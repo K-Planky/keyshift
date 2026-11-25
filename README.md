@@ -542,6 +542,115 @@ keeps the per-key `owners.csv` (including the modulo owners) and role logs.
 )
 ```
 
+### Latency during a live join
+
+On the same loopback topology as the placement experiment, with 128 vnodes
+per node, we added `extra-1` to `alpha/beta/gamma`. The same 8,192 binary keys
+held 4 KiB strings (key bytes followed by `v` padding). Comparing the two rings
+classified 1,981 keys as moving and 6,211 as unaffected. Through one router,
+eight persistent clients per group cycled through their keys with one GET in
+flight per client. There was no concurrent write workload or artificial delay.
+The other router was idle.
+
+Each of three fresh clusters ran a one-second no-change baseline, then an
+add, with a separate 500 ms warmup before each window. The add window was
+146.2–148.6 ms, from invoking the same coordinator RPC as `cluster-ctl add-node`
+through its epoch 2 reply. Latency is client wall time from just before sending
+to receipt of the full reply. A request goes in a window by its **start** time;
+we still read and verify its reply after the window closes (including 48 add
+samples across the three runs). Each percentile is nearest rank within a run;
+the table reports the median of three runs, not pooled percentiles.
+
+| Window | Keys | Samples per run | p50 (ms) | p99 (ms) |
+| --- | --- | ---: | ---: | ---: |
+| No change | Moving | 10,390–10,421 | 0.755 | 1.115 |
+| No change | Unaffected | 10,381–10,424 | 0.754 | 1.111 |
+| During add | Moving | 1,177–1,246 | 0.606 | 12.586 |
+| During add | Unaffected | 1,968–2,057 | 0.572 | 0.968 |
+
+No client errors, timeouts, or reply mismatches occurred. The add completed
+with the predicted idle epoch and counts each time. The moving-key p99 was
+12.483–12.715 ms (max 13.559 ms), consistent with some requests encountering
+a range fence and the router's 10 ms retry delay. Most requests to moving
+keys didn't hit a fence: only 38–40 per run took at least 10 ms. Unaffected
+p99 stayed below 1 ms during all three adds. The two groups share the router
+and some donors, so moving clients waiting instead of issuing more requests
+can reduce contention for unaffected clients in this closed-loop workload.
+These timings are not latency bounds for larger values or slower links.
+
+### Direct versus routed throughput
+
+We compared the course's standalone Micro-Redis with one Keyshift router and
+one storage node (128 vnodes, no membership changes). Both were release builds
+with Rust 1.99.0; the reference ran with one Tokio worker. We ran both experiments
+on the same Intel Core i5-12500H machine under Linux 6.18.33.2 (WSL2), using
+loopback in an isolated network namespace and no CPU affinity. Python 3.12.3
+and Matplotlib 3.6.3 summarized and plotted the data.
+
+`redis-benchmark` 7.0.15 ran SET and GET separately on one resident key with a
+1 KiB string, 16 persistent RESP2 clients and no pipelining (`-P 1`). Each of
+three runs per path and command warmed up with 5,000 requests, then measured
+100,000. We alternated which path ran first. All runs completed, and
+`redis-cli` 7.0.15 returned the full expected value after each run. The only
+benchmark warning was an unsupported diagnostic CONFIG probe, not a workload
+error. Throughput below is median (min–max), in thousands of ops/s. Loss is
+`1 − routed median / direct median`.
+
+| Operation | Direct Micro-Redis | Through Keyshift | Throughput loss |
+| --- | ---: | ---: | ---: |
+| SET | 189.8 (185.5–190.5) | 25.6 (25.5–25.6) | 86.5% |
+| GET | 186.6 (182.8–188.3) | 27.0 (26.7–27.0) | 85.5% |
+
+The extra TCP hop, fresh internal connection and readiness handshake on
+**every** routed request are costs the direct path does not pay. To check
+whether rapid connection turnover was hitting a port limit, we repeated the
+comparison with the ephemeral range widened from `32768–60999` to
+`15000–64000` in a disposable namespace. Routed SET and GET medians changed
+by less than 2%. These are **end-to-end gaps**, not isolated estimates of
+router overhead: the two systems also differ in framing, execution, and
+storage, and this workload tests a single hot key on one machine.
+
+![Live join and one-node performance. Bars show three-run medians; whiskers span the observed range.](benchmarks/performance.svg)
+
+### Reproduce the performance experiments
+
+Use the launcher prerequisites above, Bash, GNU `timeout`, `redis-cli`,
+`redis-benchmark` (tested with version 7.0.15), and Python with Matplotlib
+(tested with 3.6.3; for example, install `python3-matplotlib` on Debian/Ubuntu).
+Use a quiet machine and free loopback ports 6379, 6380, 6399 and 7000–7004.
+The reference checkout under `run/` is needed only for the direct baseline;
+it is not a dependency of Keyshift. Run from the repository root:
+
+```bash
+(
+  set -euo pipefail
+  cargo build --locked --release --bins --example migration_latency
+  mkdir -p run
+  output=$(mktemp -d run/perf.XXXXXX)
+  echo "Performance results: $output"
+  git clone https://github.com/cs-muic/goms-2026-t1-tools.git "$output/tools"
+  git -C "$output/tools" checkout --detach c61a64f1c4a60bca14fe0a2e27ded21c0a670bf6
+  cargo +1.99.0 build --locked --release --manifest-path "$output/tools/Cargo.toml" -p micro-redis
+
+  for rep in 1 2 3; do
+    (
+      dir=$output/latency-$rep
+      trap './scripts/cluster.py --run-dir "$dir" stop' EXIT
+      ./scripts/cluster.py --run-dir "$dir" start
+      joiner=$(MRC_NODE_SEQ=1 ./scripts/cluster.py --run-dir "$dir" start-node)
+      ./target/release/examples/migration_latency 127.0.0.1:7000 127.0.0.1:6379 "$joiner" \
+        > "$dir/requests.csv" 2> "$dir/measure.log"
+    )
+  done
+  bash scripts/measure-throughput.sh "$output/tools/target/release/micro-redis" "$output/throughput"
+  python3 scripts/plot-performance.py "$output" "$output/performance.svg" | tee "$output/summary.txt"
+)
+```
+
+Successful runs stop all experiment processes and keep the raw CSVs and
+logs. A malformed reply, failed join, failed benchmark or timeout invalidates
+the run; inspect its logs rather than summarizing partial output.
+
 ## Where AI got it wrong
 
 The initial RESP2 adaptation waited for both bytes of the bulk terminator
