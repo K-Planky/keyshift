@@ -479,6 +479,69 @@ make an ambiguous write retryable.
   transfer, then verify the moving request finishes and check exact bytes and
   list contents, not just placement or key counts.
 
+## Experiments
+
+### Placement: balance and movement
+
+Each run seeded 8,192 distinct keys through a router: the eight-byte big-endian
+encodings of 0 through 8,191, with each key's own bytes as its value. All
+hashes use seed-0 XXH3; no random generator was used. Each run started with
+`alpha`, `beta`, and `gamma`, added `extra-1`, then drained `alpha`. All
+participants used the same vnode count within a run. There was no background
+traffic. The example uses the same coordinator calls as `cluster-ctl`.
+
+At each idle epoch, the example sends a guarded `GET` for every key to all
+four storage processes, including the unjoined or drained node. It requires
+one exact value and three explicit ownership refusals, checks the serving ID
+against the ring prediction, and reconciles observed owner totals with idle
+`status` counts. Movement counts come from comparing each key's observed IDs
+in consecutive epochs, not from differences in node totals.
+
+| Vnodes per node | Initial keys (alpha / beta / gamma) | Fullest / mean | Ring moved on add | Ring moved on drain |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1,038 / 513 / 6,641 | 2.432 | 75 (0.92%) | 1,038 (12.67%) |
+| 10 | 2,876 / 2,498 / 2,818 | 1.053 | 2,248 (27.44%) | 2,424 (29.59%) |
+| 100 | 2,709 / 2,787 / 2,696 | 1.021 | 2,159 (26.35%) | 1,985 (24.23%) |
+| 1,000 | 2,673 / 2,819 / 2,700 | 1.032 | 2,091 (25.52%) | 1,980 (24.17%) |
+
+The initial mean is 8,192 / 3. All movement percentages divide by 8,192;
+the equal-share ideal is 25% for both the 3→4 join and the 4→3 drain. On the
+same keys, `hash(key) % N` moved **6,106 (74.54%)** on the join and **6,166
+(75.27%)** on the drain, appending the joiner and deleting the leaver from
+the initial order without otherwise reordering survivors.
+
+One vnode gave `gamma` 81% of the initial keys. The small movement in that
+row reflects skew: `extra-1` gained very little of the ring, and `alpha`
+already held far less than a quarter before the drain. With 100 or 1,000
+vnodes the ring moved close to the ideal share. Balance improved sharply
+from one vnode, but these are single fixed placements, not averages across
+node IDs: more vnodes did not improve every observed ratio.
+
+To reproduce on a Linux machine with the demo's default ports free, run
+from the repository root in Bash. Use a fresh cluster for each row and do
+not send other traffic during the run. The loop stops each cluster and
+keeps the per-key `owners.csv` (including the modulo owners) and role logs.
+
+```bash
+(
+  set -e
+  cargo build --locked --release --bins --example placement
+  mkdir -p run
+  output=$(mktemp -d run/placement.XXXXXX)
+  echo "Placement results: $output"
+  for vnodes in 1 10 100 1000; do
+    (
+      dir=$output/$vnodes
+      trap './scripts/cluster.py --run-dir "$dir" stop' EXIT
+      ./scripts/cluster.py --run-dir "$dir" start --vnodes "$vnodes"
+      joiner=$(MRC_NODE_SEQ=1 ./scripts/cluster.py --run-dir "$dir" start-node)
+      ./target/release/examples/placement \
+        127.0.0.1:7000 127.0.0.1:6379 "$joiner" "$vnodes" > "$dir/owners.csv"
+    )
+  done
+)
+```
+
 ## Where AI got it wrong
 
 The initial RESP2 adaptation waited for both bytes of the bulk terminator
