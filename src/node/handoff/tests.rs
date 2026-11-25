@@ -112,6 +112,20 @@ async fn fence_waits_for_admitted_writes_in_its_range_only() {
 }
 
 #[tokio::test]
+async fn reclaiming_a_large_list_yields_before_completion() {
+    let value = Value::List(VecDeque::from(vec![b"item".to_vec(); 4096]));
+    let cell = Arc::new(tokio::sync::Mutex::new(value));
+    let reclaim = reclaim_copy(cell);
+    tokio::pin!(reclaim);
+    tokio::select! {
+        biased;
+        () = &mut reclaim => panic!("reclaimed the entire list without yielding"),
+        _ = std::future::ready(()) => {}
+    }
+    reclaim.await;
+}
+
+#[tokio::test]
 async fn truncated_image_leaves_staged_bytes_inaccessible() {
     tokio::time::timeout(Duration::from_secs(1), async {
         let source = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -60,11 +60,11 @@ Check epoch 1 and zero keys per node, then try both routers:
 ```sh
 ./target/release/cluster-ctl --coordinator 127.0.0.1:7000 status
 # epoch 1, change idle, alpha/beta/gamma each keys=0
-redis-cli -p 6379 SET greeting hello
-redis-cli -p 6380 GET greeting
-redis-cli -p 6380 RPUSH tasks first second
-redis-cli -p 6379 LRANGE tasks 0 -1
-redis-cli -p 6379 EXISTS greeting tasks tasks missing  # 3
+redis-cli -p 6379 SET greeting:5 hello
+redis-cli -p 6380 GET greeting:5
+redis-cli -p 6380 RPUSH tasks:1 first second
+redis-cli -p 6379 LRANGE tasks:1 0 -1
+redis-cli -p 6379 EXISTS greeting:5 tasks:1 tasks:1 missing  # 3
 redis-cli -p 6380 PING 'hello router'
 redis-cli -p 6380 SELECT 0
 ```
@@ -80,9 +80,13 @@ joiner=$(MRC_NODE_SEQ=1 ./scripts/cluster.py start-node)
 ./target/release/cluster-ctl --coordinator 127.0.0.1:7000 add-node "$joiner"
 # added 127.0.0.1:7004 at epoch 2
 ./target/release/cluster-ctl --coordinator 127.0.0.1:7000 status
-redis-cli -p 6380 GET greeting
-redis-cli -p 6379 LRANGE tasks 0 -1
+# epoch 2, extra-1 keys=2
+redis-cli -p 6380 GET greeting:5
+redis-cli -p 6379 LRANGE tasks:1 0 -1
 ```
+
+With the default IDs and 128 vnodes per node, `greeting:5` moves from
+`alpha` to `extra-1`, and `tasks:1` moves from `beta` to `extra-1`.
 
 For a join, the coordinator discovers the new node's ID and `--vnodes` (128
 if omitted); the initial members' vnode counts still come from
@@ -98,8 +102,9 @@ command succeeds:
 ./target/release/cluster-ctl --coordinator 127.0.0.1:7000 remove-node "$joiner"
 # removed 127.0.0.1:7004 at epoch 3
 ./target/release/cluster-ctl --coordinator 127.0.0.1:7000 status
-redis-cli -p 6379 LRANGE tasks 0 -1
-redis-cli -p 6380 GET greeting
+# epoch 3, alpha and beta each keys=1, gamma keys=0
+redis-cli -p 6379 LRANGE tasks:1 0 -1
+redis-cli -p 6380 GET greeting:5
 ```
 
 Exit 0 means all moved ranges have been activated, the donor copies have
@@ -123,10 +128,11 @@ once the new view commits. Counts are physical keys (a whole list counts as
 one); staged and retained copies can be included during a move. Progress is
 a snapshot, while counts are independent per-node samples taken afterward.
 Counts have a one-second diagnostic deadline: status reports an unavailable
-count during a change, or exits nonzero if a
-count fails while idle. The read-only join discovery also has a one-second
-deadline; if a valid node is too slow to identify itself, retry the add. Data and
-transfer RPCs don't use these deadlines.
+count during a change, or exits nonzero if a count fails while idle. Join
+preflight also requires the empty node to answer discovery within one second
+so a misaddressed operator command cannot hold the membership permit
+indefinitely. This can reject a slow but valid join without changing grants;
+retry once the node is responsive. Data and transfer RPCs have no such deadline.
 
 `cargo test --locked --test cluster_tcp` exercises the RESP2 API, joins and
 drains across separate processes. After a release build, with the default
@@ -139,25 +145,28 @@ Start from a fresh cluster so membership and node sequence numbers match the
 command below. With `mrc-check` on `PATH`, run from the repository root:
 
 ```sh
-./scripts/cluster.py stop
-./scripts/cluster.py start
-mrc-check run \
-  --router 127.0.0.1:6379 --router 127.0.0.1:6380 \
-  --node 127.0.0.1:7001 --node 127.0.0.1:7002 --node 127.0.0.1:7003 \
-  --start-node './scripts/cluster.py start-node' \
-  --ctl './target/release/cluster-ctl --coordinator 127.0.0.1:7000' \
-  --router-pid @run/router-6380.pid \
-  --seed 11 --history run/checker.jsonl
-./target/release/cluster-ctl --coordinator 127.0.0.1:7000 status
-./scripts/cluster.py stop
+(
+  set -e
+  ./scripts/cluster.py stop
+  ./scripts/cluster.py start
+  trap './scripts/cluster.py stop || exit 1' EXIT
+  mrc-check run \
+    --router 127.0.0.1:6379 --router 127.0.0.1:6380 \
+    --node 127.0.0.1:7001 --node 127.0.0.1:7002 --node 127.0.0.1:7003 \
+    --start-node './scripts/cluster.py start-node' \
+    --ctl './target/release/cluster-ctl --coordinator 127.0.0.1:7000' \
+    --router-pid @run/router-6380.pid \
+    --seed 11 --history run/checker.jsonl
+  ./target/release/cluster-ctl --coordinator 127.0.0.1:7000 status
+)
 ```
 
 In the schedule summary, check that `add-node` finished between `SIGSTOP`
 and `SIGCONT` on the second router, and that the later `remove-node`
 succeeded. Final status should show an idle epoch 3.
 
-For a manual run, start a fresh cluster and use the same `mrc-check run`
-command, replacing its last line with
+For a manual run, start a fresh cluster with `./scripts/cluster.py start`.
+Run just the `mrc-check run` command above, replacing its last line with
 `--schedule '' --duration 90s --seed 12 --history run/checker-manual.jsonl`.
 Keep the cluster running. After the checker reports its first workload
 progress line, run this in a second terminal:
@@ -180,9 +189,10 @@ from the same terminal:
 
 Confirm that the workload was still running when both commands finished.
 The empty schedule does not record manual changes in the history, so keep
-the CLI replies and progress lines alongside it. Wait for the final reads
-and `PASS` before cleanup. If a run fails, keep the history and use
-`mrc-check check <history-file>` to replay the analysis.
+the CLI replies and progress lines alongside it. After the final reads and
+`PASS`, confirm idle epoch 3 again, then run `./scripts/cluster.py stop`.
+If a run fails, keep the history and use `mrc-check check <history-file>`
+to replay the analysis.
 
 With `mrc-check` 0.1.0 (course tools commit `c61a64f`), the two scenarios
 passed on loopback with the release build, 128 vnodes/member, two routers,
@@ -261,9 +271,13 @@ with no serving rights. Run only one coordinator: it publishes epoch 1 only
 after every initial node acknowledges its grant. A TCP connect during
 bootstrap is not a readiness check. On failed bootstrap no view is published
 and earlier grants are not rolled back: retry the identical configuration or
-stop all processes and start fresh. Each router fetches its initial view
+stop all processes and start fresh. If bootstrap waits indefinitely, check
+that every `--node` address points to a listening storage node, not a RESP
+router waiting for a client request. Each router fetches its initial view
 before listening and must be able to reach the coordinator and all advertised
-nodes. Stop roles run by hand with Ctrl-C in their respective terminals.
+nodes. The coordinator must reach all storage nodes, and storage nodes must
+reach one another for range handoffs. Stop roles run by hand with Ctrl-C in
+their respective terminals.
 
 ## Ring placement
 
@@ -415,24 +429,24 @@ of waiting on transfer RPCs. The fence
 covers a diff interval, not a node or all ranges in the change. Track admitted
 operations by hash so the fence can wait only for those in its interval. Index
 stored keys by hash (with raw keys distinguishing collisions) so the copy and
-cleanup need not scan unrelated data. Stage and clean up in bounded batches;
-activation should open a gate, not copy data under a shared lock. Keep shared
-admission/index sections short; never hold a shared guard while waiting for
-commands to drain, streaming, or waiting on TCP. Use independent exchanges for
-unrelated requests so a slow moving-key reply cannot block traffic to the same
-node. Freeze-and-copy stalls only that interval, but a large list, skewed
-interval, or slow link can stretch the stall. Small vnode intervals help, but
-there is no fixed latency bound. Measure both moving and unaffected keys.
+cleanup need not scan unrelated data. Stream bounded records, detach one key at a
+time during cleanup, and yield between batches when reclaiming a large donor
+list. Activation opens a gate rather than copying data under a shared lock.
+No shared admission/index guard spans draining, streaming, or waiting on TCP.
+Unrelated requests use independent exchanges. Only the moving interval waits
+for the handoff; other traffic still shares CPU, memory and network bandwidth.
+A large list, skewed interval, or slow link can stretch moving-key stalls.
+Small vnode intervals help, but there is no fixed latency bound.
 
 ### TCP and retry rules
 
 Internal control fields and data commands are framed as RESP2 arrays of
 bulk strings. Each exchange starts with a role-specific readiness marker.
 Data reply tags distinguish a length-prefixed Redis reply (including Redis
-errors), `NotServing` with the base epoch (zero before bootstrap), and `Moving`
-with the pending epoch at a fenced donor. Either refusal guarantees the
-command did not execute. A connection failure before submission (such as a
-stopped leaver's address) also permits a refresh and retry. Once a request
+errors), `NotServing` with the node's installed epoch (zero before bootstrap),
+and `Moving` with the pending epoch at a fenced donor. Either refusal means
+the command did not execute. A connection failure before submission (such as
+a stopped leaver's address) also permits a refresh and retry. Once a request
 may have reached a node, wait for its reply: slowness or a timeout is not
 permission to replay it. An unexpected transport failure with no definitive
 reply is an unknown outcome, not a redirect or success.

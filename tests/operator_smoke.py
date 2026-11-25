@@ -25,14 +25,27 @@ def smoke(directory):
     handles = {}
     try:
         run(*harness, "start")
-        status = run(*ctl, "status")
-        assert status.startswith("epoch 1\nchange idle\n")
-        members = [line.split()[2:] for line in status.splitlines() if line.startswith("node ")]
-        assert members == [[f"127.0.0.1:{p}", "vnodes=128", "keys=0"] for p in range(7001, 7004)]
+        def expect_counts(epoch, *members):
+            header, change, *rows = run(*ctl, "status").splitlines()
+            assert [header, change] == [f"epoch {epoch}", "change idle"]
+            assert rows == [
+                f"node {name} 127.0.0.1:{port} vnodes=128 keys={keys}"
+                for name, port, keys in members
+            ]
+
+        def expect_values():
+            for port in (6379, 6380):
+                assert redis(port, "GET", "greeting:5") == "hello\n"
+                assert redis(port, "LRANGE", "tasks:1", "0", "-1") == "first\nsecond\n"
+
+        empty = (("alpha", 7001, 0), ("beta", 7002, 0), ("gamma", 7003, 0))
+        populated = (("alpha", 7001, 1), ("beta", 7002, 1), ("gamma", 7003, 0))
+        expect_counts(1, *empty)
         assert redis(6379, "PING") == "PONG\n"
-        assert redis(6380, "GET", "greeting") == "\n"
-        assert redis(6379, "SET", "greeting", "hello") == "OK\n"
-        assert redis(6380, "RPUSH", "tasks", "first", "second") == "2\n"
+        assert redis(6380, "GET", "greeting:5") == "\n"
+        assert redis(6379, "SET", "greeting:5", "hello") == "OK\n"
+        assert redis(6380, "RPUSH", "tasks:1", "first", "second") == "2\n"
+        expect_counts(1, *populated)
 
         def hook(seq):
             # capture_output also verifies that the child didn't inherit stdout.
@@ -40,13 +53,12 @@ def smoke(directory):
 
         assert hook(1) == "127.0.0.1:7004\n"
         assert run(*ctl, "add-node", "127.0.0.1:7004") == "added 127.0.0.1:7004 at epoch 2\n"
+        expect_counts(2, *empty[:2], ("extra-1", 7004, 2), empty[2])
+        expect_values()
         assert (run(*ctl, "remove-node", "127.0.0.1:7004")
                 == "removed 127.0.0.1:7004 at epoch 3\n")
-        status = run(*ctl, "status")
-        assert status.startswith("epoch 3\nchange idle\n") and "127.0.0.1:7004" not in status
-        for port in (6379, 6380):
-            assert redis(port, "GET", "greeting") == "hello\n"
-            assert redis(port, "LRANGE", "tasks", "0", "-1") == "first\nsecond\n"
+        expect_counts(3, *populated)
+        expect_values()
         assert hook(2) == "127.0.0.1:7005\n"  # never added
 
         for path in directory.glob("*.pid"):

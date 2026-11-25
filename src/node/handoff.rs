@@ -11,7 +11,7 @@ use tokio::sync::Notify;
 use crate::cluster::{Endpoint, View};
 use crate::resp::Request;
 use crate::ring::{HashRange, hash_key};
-use crate::store::Value;
+use crate::store::{Value, ValueCell};
 use crate::wire::{self, Connection, NODE_READY, invalid, parse_field};
 
 use super::{Node, State, check_target};
@@ -390,11 +390,26 @@ impl Node {
                 };
                 state.store.remove(&key)
             };
-            // A large list can be expensive to drop. Do it outside the index guard.
-            drop(removed);
+            if let Some(removed) = removed {
+                reclaim_copy(removed).await;
+            }
             tokio::task::yield_now().await;
         }
         self.advance(handoff, Phase::Cleaning, Phase::Cleaned)
+    }
+}
+
+async fn reclaim_copy(cell: ValueCell) {
+    // The donor is fenced and drained. Reclaim the detached value without
+    // monopolizing the node's executor even if a list grew over many pushes.
+    const RECLAIM_BATCH: usize = 1024;
+    if let Some(cell) = Arc::into_inner(cell)
+        && let Value::List(mut items) = cell.into_inner()
+    {
+        while items.len() > RECLAIM_BATCH {
+            items.truncate(items.len() - RECLAIM_BATCH);
+            tokio::task::yield_now().await;
+        }
     }
 }
 
