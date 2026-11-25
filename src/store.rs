@@ -16,6 +16,10 @@ pub struct Store {
 }
 
 impl Store {
+    pub fn key_count(&self) -> usize {
+        self.values.len()
+    }
+
     /// Execute one validated command on the local data. This does not check ownership.
     pub fn execute_key(&mut self, command: KeyCommand) -> Reply {
         let KeyCommand { key, operation } = command;

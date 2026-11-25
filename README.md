@@ -5,16 +5,17 @@ planned Tokio cluster has separate storage nodes, routers and one coordinator,
 with key placement on a consistent hash ring. Clients will use RESP2 via
 unmodified `redis-cli`.
 
-The shared library implements ring placement, RESP2 request framing and reply
-encoding, and local Redis data commands. There are no runnable cluster
-processes yet.
+The coordinator and storage nodes can run a fixed-membership cluster, and
+`cluster-ctl status` reports its membership and key counts. Routers and live
+membership changes are not implemented yet; `redis-cli` cannot connect to the
+internal storage endpoints.
 
 ## Prerequisites
 
 - [rustup](https://rustup.rs/) and a native linker. The repository pins stable
   Rust **1.99.0**, including Cargo, rustfmt and Clippy. Run Cargo from the
   repository root to use that pin.
-- For cluster testing once the processes are available: `redis-cli` and the
+- For router and live migration testing in later stages: `redis-cli` and the
   course's [`mrc-check`](https://github.com/cs-muic/goms-2026-t1-tools/tree/main/mrc-check).
   Follow the checker's README to build or install it separately. Neither tool is
   required for the Cargo checks below.
@@ -30,9 +31,9 @@ cargo test --locked
 ```
 
 Keyshift is one Cargo package. Shared placement, framing and cluster logic
-belong in the library (`src/lib.rs` and its modules). The storage node, router,
-coordinator and `cluster-ctl` will get separate entry points in `src/bin/` as
-they are implemented. Keep the entry points focused on configuration and
+belong in the library (`src/lib.rs` and its modules). The storage node,
+coordinator and `cluster-ctl` use separate entry points in `src/bin/`; the
+router will get one as well. Keep the entry points focused on configuration and
 process startup. Keep `Cargo.lock` in Git and keep build outputs (`target/`)
 and local runtime files (`run/`) out of Git.
 
@@ -41,6 +42,57 @@ boundaries, and return explicit errors with enough context to diagnose failures
 without logging raw keys or values. Put unit tests next to their modules and
 integration tests for public behavior in `tests/`. Use real TCP for
 cross-process checks.
+
+## Run a static cluster
+
+Build with `cargo build --locked`, then run each of these in its own terminal
+from the repository root, starting the storage nodes first:
+
+```sh
+./target/debug/storage-node --listen 127.0.0.1:7001 --id alpha
+./target/debug/storage-node --listen 127.0.0.1:7002 --id beta
+./target/debug/coordinator --listen 127.0.0.1:7000 \
+  --node alpha 127.0.0.1:7001 128 --node beta 127.0.0.1:7002 128
+```
+
+A node's `--listen` is its **bind** address; the coordinator's `--node` takes
+an ID, a **reachable advertised** IP and port, and a positive vnode count.
+For other hosts, advertise their internal IPs rather than loopback or a
+wildcard address. Use IPv4 `ip:port` or IPv6 `[ip]:port` literals. IDs are
+case-sensitive (1–64 ASCII letters, digits, `_`, `.`, or `-`); keep them
+stable if addresses change. Initial configuration needs distinct IDs and
+advertised addresses, up to 341 nodes and 1,000,000 total vnodes. Internal
+listeners aren't authenticated or encrypted: bind/firewall them so only
+trusted cluster peers and operators can reach them.
+
+A storage node prints its listen address once bound, but it starts with no
+serving rights. Run only one coordinator. The coordinator waits for an epoch
+1 grant acknowledgement from every configured node before printing its
+listen address and publishing the view. It closes connections without a
+readiness marker during bootstrap; a successful TCP connect isn't a readiness
+check. If startup fails partway through, no view is published. Earlier grants
+are not rolled back: retry with the **identical** configuration once the
+problem is resolved, or stop all processes and start with fresh empty nodes.
+This is not a crash recovery mechanism.
+
+After coordinator readiness:
+
+```sh
+./target/debug/cluster-ctl --coordinator 127.0.0.1:7000 status
+# epoch 1
+# change idle
+# node alpha 127.0.0.1:7001 vnodes=128 keys=0
+# node beta 127.0.0.1:7002 vnodes=128 keys=0
+```
+
+Counts are the number of distinct stored keys (an entire list counts as one),
+exact per node when sampled, not a simultaneous cluster-wide snapshot. Status
+queries all members in turn; a failed count makes it exit nonzero rather than
+print a guessed count. Internal RPCs assume eventual replies and don't impose
+an application deadline; a slow member can delay status but not view fetches.
+`cargo test --locked --test cluster_tcp` exercises writes, reads, misroutes
+and populated status across separate processes. Stop the static demo with
+Ctrl-C in each terminal when done; its data is in memory.
 
 ## Ring placement
 
@@ -79,20 +131,19 @@ The codec accepts arrays of non-null bulk strings, up to 1,024 arguments,
 values may be empty or contain arbitrary bytes. `src/command.rs` validates
 `GET`, bare `SET`, `LPUSH`, `RPUSH`, `LLEN`, inclusive `LRANGE` with negative
 indices, and `EXISTS` (including repeated keys) before dispatch.
-`src/store.rs` only executes local operations; network callers must check
-serving rights for every key before access. No storage listener is exposed.
-`PING` and `SELECT` will be router-local. The data commands follow the
-[Redis command reference](https://redis.io/docs/latest/commands/).
+`src/store.rs` only executes local operations. `src/node.rs` is the network
+boundary: it checks the local grant and executes under one guard, then releases
+it before writing the reply. Network storage accepts only single-key commands,
+including single-key `EXISTS`. `PING` and `SELECT` will be router-local. The
+data commands follow the [Redis command reference](https://redis.io/docs/latest/commands/).
 
 ## Proposed ownership and migration protocol
 
-This is the design for the cluster processes, not behavior implemented by the
-current library. The coordinator serializes changes and computes disjoint
-`Ring::changes_to` intervals from committed epoch `E` to pending epoch `E+1`.
-It bootstraps a nonempty ring on empty nodes and publishes the initial view
-only after those nodes acknowledge their grants. Uninitialized nodes cannot
-serve. A join needs a reachable, empty node without serving grants; a drain
-needs a remaining owner. Invalid and overlapping requests have no effect.
+Bootstrap and static ownership checks are implemented. The live handoff
+below is still a design: the coordinator will serialize changes and compute
+disjoint `Ring::changes_to` intervals from committed epoch `E` to pending
+epoch `E+1`. A join needs a reachable, empty node without serving grants; a
+drain needs a remaining owner. Invalid and overlapping requests have no effect.
 
 ### Placement is not permission
 
@@ -177,10 +228,12 @@ there is no fixed latency bound. Measure both moving and unaffected keys.
 
 ### TCP and retry rules
 
-Clients speak RESP2 to routers; control and guarded data exchanges use a
-small typed, framed protocol on trusted internal TCP endpoints. A storage
-response is either the command's Redis reply (including Redis errors) or a
-separate `NotServing` refusal, which guarantees the command did not execute.
+Internal control fields and data commands are framed as RESP2 arrays of
+bulk strings. Each exchange starts with a role-specific readiness marker.
+Data replies have a distinct tag: either a length-prefixed Redis reply
+(including Redis errors) or `NotServing` with the local epoch (zero before
+bootstrap). A refusal guarantees the command did not execute. The router
+will speak RESP2 to clients and use the following retry rules internally.
 On refusal, fetch a routing snapshot and try the indicated owner again. If the
 range is still frozen, back off briefly and refresh again. A connection failure
 before submission (such as a stopped leaver's address) also permits a refresh
@@ -195,9 +248,9 @@ not the raw keys or values.
 
 Use one data RPC per internal TCP connection. The router sends only
 once an accepted handler signals it is ready, so a connection closed before
-that signal has submitted nothing. Removing a node does not terminate it or
-wait for routers. On orderly shutdown, stop accepting connections and let
-ready handlers finish their exchanges, including any old replies or new
+that signal has submitted nothing. In the planned drain, removing a node
+will not terminate it or wait for routers. On orderly shutdown, stop accepting
+connections and let ready handlers finish their exchanges, including any old replies or new
 refusals. A paused peer can delay handler shutdown, not membership completion.
 Forcibly killing a node mid-RPC is outside the no-crash model and does not
 make an ambiguous write retryable.
@@ -237,6 +290,13 @@ by `x` instead of `\r` and kept the connection open. The test timed out:
 the decoder was waiting for another byte even though the request was
 already invalid. It now checks `\r` before reading `\n`; the test verifies
 immediate rejection and still distinguishes a valid but truncated prefix.
+
+The first coordinator implementation bound its socket but didn't accept
+connections until bootstrap finished. During review, a test advertised that
+socket as a storage node. The coordinator connected to itself and waited for
+a storage readiness marker it would never send; the test timed out. It now
+closes incoming connections while bootstrapping, so the same configuration
+fails with the offending node's address instead of hanging.
 
 ## Scope
 
