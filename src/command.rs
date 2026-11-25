@@ -22,6 +22,33 @@ impl KeyCommand {
     pub fn key(&self) -> &[u8] {
         &self.key
     }
+
+    /// Build the single-key wire request, moving rather than copying payloads.
+    pub(crate) fn into_request(self) -> Request {
+        use Operation::*;
+
+        let Self { key, operation } = self;
+        match operation {
+            Get => vec![b"GET".to_vec(), key],
+            Set(value) => vec![b"SET".to_vec(), key, value],
+            Push { end, values } => {
+                let name = match end {
+                    End::Left => b"LPUSH",
+                    End::Right => b"RPUSH",
+                };
+                let mut request = vec![name.to_vec(), key];
+                request.extend(values);
+                request
+            }
+            ListLength => vec![b"LLEN".to_vec(), key],
+            ListRange { start, stop } => vec![
+                b"LRANGE".to_vec(),
+                key,
+                start.to_string().into_bytes(),
+                stop.to_string().into_bytes(),
+            ],
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -89,8 +116,8 @@ pub fn parse(mut request: Request) -> Result<Command, CommandError> {
         (b"LRANGE", [key, start, stop]) => (
             key,
             ListRange {
-                start: parse_index(start)?,
-                stop: parse_index(stop)?,
+                start: parse_integer(start)?,
+                stop: parse_integer(stop)?,
             },
         ),
         (b"EXISTS", keys) if !keys.is_empty() => {
@@ -116,7 +143,7 @@ pub fn parse(mut request: Request) -> Result<Command, CommandError> {
     }))
 }
 
-fn parse_index(bytes: &[u8]) -> Result<i64, CommandError> {
+pub(crate) fn parse_integer(bytes: &[u8]) -> Result<i64, CommandError> {
     if bytes == b"0" {
         return Ok(0);
     }

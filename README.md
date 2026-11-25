@@ -1,24 +1,20 @@
 # Keyshift
 
-Keyshift is a Rust project for an in-memory Redis-compatible cluster. The
-planned Tokio cluster has separate storage nodes, routers and one coordinator,
-with key placement on a consistent hash ring. Clients will use RESP2 via
-unmodified `redis-cli`.
-
-The coordinator and storage nodes can run a fixed-membership cluster, and
-`cluster-ctl status` reports its membership and key counts. Routers and live
-membership changes are not implemented yet; `redis-cli` cannot connect to the
-internal storage endpoints.
+Keyshift is an in-memory Redis-compatible cluster built with Rust and Tokio.
+Separate storage nodes, routers and one coordinator use a consistent hash ring
+for placement. With fixed membership, clients can use unmodified `redis-cli`
+against any router, and `cluster-ctl status` reports membership and key counts.
+Live joins and drains are not implemented yet.
 
 ## Prerequisites
 
 - [rustup](https://rustup.rs/) and a native linker. The repository pins stable
   Rust **1.99.0**, including Cargo, rustfmt and Clippy. Run Cargo from the
   repository root to use that pin.
-- For router and live migration testing in later stages: `redis-cli` and the
-  course's [`mrc-check`](https://github.com/cs-muic/goms-2026-t1-tools/tree/main/mrc-check).
-  Follow the checker's README to build or install it separately. Neither tool is
-  required for the Cargo checks below.
+- `redis-cli` for the static cluster walkthrough below. For later live
+  migration testing, follow the course's
+  [`mrc-check` README](https://github.com/cs-muic/goms-2026-t1-tools/tree/main/mrc-check)
+  to build or install the checker. Neither tool is required for Cargo checks.
 
 ## Development
 
@@ -31,11 +27,10 @@ cargo test --locked
 ```
 
 Keyshift is one Cargo package. Shared placement, framing and cluster logic
-belong in the library (`src/lib.rs` and its modules). The storage node,
-coordinator and `cluster-ctl` use separate entry points in `src/bin/`; the
-router will get one as well. Keep the entry points focused on configuration and
-process startup. Keep `Cargo.lock` in Git and keep build outputs (`target/`)
-and local runtime files (`run/`) out of Git.
+belong in the library (`src/lib.rs` and its modules). Each role and the
+`cluster-ctl` CLI have separate entry points in `src/bin/`, focused on
+configuration and process startup. Keep `Cargo.lock` in Git and keep build
+outputs (`target/`) and local runtime files (`run/`) out of Git.
 
 Keep keys and values as bytes, validate inputs at protocol and configuration
 boundaries, and return explicit errors with enough context to diagnose failures
@@ -75,7 +70,20 @@ are not rolled back: retry with the **identical** configuration once the
 problem is resolved, or stop all processes and start with fresh empty nodes.
 This is not a crash recovery mechanism.
 
-After coordinator readiness:
+After coordinator readiness, start two independent routers in their own terminals:
+
+```sh
+./target/debug/router --listen 127.0.0.1:6379 --coordinator 127.0.0.1:7000
+./target/debug/router --listen 127.0.0.1:6380 --coordinator 127.0.0.1:7000
+```
+
+Each router must be able to reach both the coordinator and all advertised node
+addresses. The router prints its listen address only after fetching its initial
+view from the coordinator and binding. Connect clients to the routers, not to
+storage nodes. The router client listener is also unauthenticated and
+unencrypted; expose it only to trusted clients.
+
+Once the routers are listening, check the empty cluster and try both endpoints:
 
 ```sh
 ./target/debug/cluster-ctl --coordinator 127.0.0.1:7000 status
@@ -83,6 +91,13 @@ After coordinator readiness:
 # change idle
 # node alpha 127.0.0.1:7001 vnodes=128 keys=0
 # node beta 127.0.0.1:7002 vnodes=128 keys=0
+redis-cli -p 6379 SET greeting hello
+redis-cli -p 6380 GET greeting
+redis-cli -p 6380 RPUSH tasks first second
+redis-cli -p 6379 LRANGE tasks 0 -1
+redis-cli -p 6379 EXISTS greeting tasks tasks missing  # 3
+redis-cli -p 6380 PING 'hello router'
+redis-cli -p 6380 SELECT 0
 ```
 
 Counts are the number of distinct stored keys (an entire list counts as one),
@@ -90,9 +105,9 @@ exact per node when sampled, not a simultaneous cluster-wide snapshot. Status
 queries all members in turn; a failed count makes it exit nonzero rather than
 print a guessed count. Internal RPCs assume eventual replies and don't impose
 an application deadline; a slow member can delay status but not view fetches.
-`cargo test --locked --test cluster_tcp` exercises writes, reads, misroutes
-and populated status across separate processes. Stop the static demo with
-Ctrl-C in each terminal when done; its data is in memory.
+`cargo test --locked --test cluster_tcp` exercises the same RESP2 API, guarded
+storage, stale routing and populated status across separate processes. Stop the
+static demo with Ctrl-C in each terminal when done; its data is in memory.
 
 ## Ring placement
 
@@ -134,8 +149,24 @@ indices, and `EXISTS` (including repeated keys) before dispatch.
 `src/store.rs` only executes local operations. `src/node.rs` is the network
 boundary: it checks the local grant and executes under one guard, then releases
 it before writing the reply. Network storage accepts only single-key commands,
-including single-key `EXISTS`. `PING` and `SELECT` will be router-local. The
-data commands follow the [Redis command reference](https://redis.io/docs/latest/commands/).
+including single-key `EXISTS`. `src/router.rs` validates client commands and
+sums single-key `EXISTS` replies from the respective owners. Each argument counts,
+including repeat occurrences; the result is not a multi-key snapshot. `PING`
+(with or without a message) and `SELECT` (only DB 0) are router-local. The
+commands follow the [Redis command reference](https://redis.io/docs/latest/commands/).
+
+### Static router retries
+
+Each router caches its own immutable snapshot and refreshes on a typed
+ownership refusal or a connection failure before request submission. Either
+means the command did not run. The router accepts only a newer epoch and tries
+again once if the refreshed view routes that key to a different address. An
+unchanged destination in the static cluster is an error, not a reason to spin.
+After attempting to submit the command, the router waits for the reply with no
+application deadline. Storage command errors are returned as-is. A transport
+failure after submission was attempted returns an unknown-outcome error without
+replaying the request. Other client connections can make progress while one
+waits. The live protocol below will need to wait through temporary fences.
 
 ## Proposed ownership and migration protocol
 
@@ -232,14 +263,14 @@ Internal control fields and data commands are framed as RESP2 arrays of
 bulk strings. Each exchange starts with a role-specific readiness marker.
 Data replies have a distinct tag: either a length-prefixed Redis reply
 (including Redis errors) or `NotServing` with the local epoch (zero before
-bootstrap). A refusal guarantees the command did not execute. The router
-will speak RESP2 to clients and use the following retry rules internally.
-On refusal, fetch a routing snapshot and try the indicated owner again. If the
-range is still frozen, back off briefly and refresh again. A connection failure
-before submission (such as a stopped leaver's address) also permits a refresh
-and retry. Once a request may have reached a node, wait for its reply: slowness
-or a timeout is not permission to replay it. An unexpected transport failure
-with no definitive reply is an unknown outcome, not a redirect or success.
+bootstrap). A refusal guarantees the command did not execute. The static
+router refreshes as described above. During a live move, if the range is still
+frozen after refresh, the router will back off briefly and refresh again. A
+connection failure before submission (such as a stopped leaver's address) also
+permits a refresh and retry. Once a request may have reached a node, wait for
+its reply: slowness or a timeout is not permission to replay it. An unexpected
+transport failure with no definitive reply is an unknown outcome, not a redirect
+or success.
 Likewise, a missing control acknowledgement does not advance a phase; on an
 unexpected transfer failure after fencing, report the phase and leave the
 change incomplete (no new membership change) rather than reopening the donor

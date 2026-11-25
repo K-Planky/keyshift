@@ -6,5 +6,6 @@ pub mod coordinator;
 pub mod node;
 pub mod resp;
 pub mod ring;
+pub mod router;
 pub mod store;
 mod wire;
