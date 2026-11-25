@@ -101,7 +101,8 @@ impl Router {
         let key = &request[1]; // dispatch supplies only validated single-key requests
         let mut view = self.view.read().await.clone();
         loop {
-            let (epoch, _) = view.version();
+            let version = view.version();
+            let epoch = version.0;
             let addr = destination(&view, key)?;
             let reason = match node::request(addr, epoch, request).await {
                 Ok(DataReply::Redis(reply)) => return Ok(reply),
@@ -129,10 +130,11 @@ impl Router {
                 "ERR storage {addr} at routing epoch {epoch}: {reason}; refreshing from {}: {error}",
                 self.coordinator
             )))?;
-            if destination(&view, key)? == addr {
-                // Only a typed fence refusal permits waiting without a new route.
+            if view.version() == version {
+                // Ordinary refusals and unsubmitted requests require progress.
+                // A newer view can send a key back to the same address.
                 return Err(io::Error::other(format!(
-                    "ERR storage {addr} at routing epoch {epoch}: {reason}; route unchanged after refresh (epoch {})",
+                    "ERR storage {addr} at routing epoch {epoch}: {reason}; routing version unchanged after refresh (epoch {})",
                     view.version().0
                 )));
             }

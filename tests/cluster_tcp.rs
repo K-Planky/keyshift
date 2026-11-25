@@ -593,7 +593,7 @@ async fn router_refreshes_after_a_real_ownership_refusal_and_pushes_once() {
 }
 
 #[tokio::test]
-async fn router_returns_an_error_if_refresh_leaves_a_refused_route_unchanged() {
+async fn router_returns_an_error_if_refresh_leaves_a_refused_version_unchanged() {
     timeout(WAIT, async {
         let (_alpha, a) = start_node("alpha"); // no grant: all requests are refused
         let fake = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -615,7 +615,7 @@ async fn router_returns_an_error_if_refresh_leaves_a_refused_route_unchanged() {
         let mut client = TcpStream::connect(addr).await.unwrap();
         let expected = format!(
             "-ERR storage {a} at routing epoch 1: node refused at local epoch 0; \
-             route unchanged after refresh (epoch 1)\r\n"
+             routing version unchanged after refresh (epoch 1)\r\n"
         );
         exchange(&mut client, &[b"GET", b"k"], expected.as_bytes()).await;
         snapshots.await.unwrap();

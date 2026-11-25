@@ -307,6 +307,82 @@ async fn shutdown_with_ready_request(mut leaver: Process, addr: SocketAddr, list
 }
 
 #[tokio::test]
+async fn delayed_refresh_retries_when_a_key_returns_to_the_same_owner() {
+    timeout(WAIT, async {
+        let (_alpha, a) = start_node("alpha");
+        let (_beta, b) = start_node("beta");
+        let (_gamma, g) = start_joiner("gamma", "8");
+        let (_coord, c) = start_coordinator(a, b);
+        let initial = coordinator::fetch_view(c).await.unwrap();
+        let mut endpoints = initial.base().endpoints().to_vec();
+        endpoints.push(Endpoint {
+            member: Member {
+                id: "gamma".into(),
+                vnodes: 8.try_into().unwrap(),
+            },
+            addr: g,
+        });
+        let joined = View::new(2, endpoints).unwrap();
+        let [list] = keys(|key| {
+            initial.base().ring().owner(key) == Some("alpha")
+                && joined.ring().owner(key) == Some("gamma")
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let refresh = Arc::new(Gate::default());
+        let hold = refresh.clone();
+        let proxy = tokio::spawn(async move {
+            // Forward startup normally; delay the next VIEW until after the drain.
+            for should_hold in [false, true] {
+                let (mut router, _) = listener.accept().await.unwrap();
+                if should_hold {
+                    hold.hold().await;
+                }
+                let mut coordinator = TcpStream::connect(c).await.unwrap();
+                tokio::io::copy_bidirectional(&mut router, &mut coordinator)
+                    .await
+                    .unwrap();
+            }
+        });
+        let (_stale, addr) = tokio::task::spawn_blocking(move || start_router(proxy_addr))
+            .await
+            .unwrap();
+        let mut stale = TcpStream::connect(addr).await.unwrap();
+        exchange(&mut stale, &[b"RPUSH", &list, b"seed"], b":1\r\n").await;
+        assert_eq!(coordinator::add_node(c, g).await.unwrap(), 2);
+        assert_eq!(
+            data(g, 2, &[b"RPUSH", &list, b"joined"]).await,
+            redis(b":2\r\n")
+        );
+
+        let push = tokio::spawn(async move {
+            // Alpha refuses under epoch 2; the router won't see the VIEW until epoch 3.
+            exchange(&mut stale, &[b"RPUSH", &list, b"once"], b":3\r\n").await;
+            stale
+        });
+        refresh.reached.notified().await;
+        assert_eq!(coordinator::remove_node(c, g).await.unwrap(), 3);
+        refresh.release.notify_one();
+        let mut stale = push.await.unwrap();
+        proxy.await.unwrap();
+
+        let (_fresh, addr) = start_router(c);
+        let mut fresh = TcpStream::connect(addr).await.unwrap();
+        for client in [&mut stale, &mut fresh] {
+            exchange(
+                client,
+                &[b"LRANGE", &list, b"0", b"-1"],
+                b"*3\r\n$4\r\nseed\r\n$6\r\njoined\r\n$4\r\nonce\r\n",
+            )
+            .await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn invalid_removals_leave_the_last_owner_serving() {
     timeout(WAIT, async {
         let (_alpha, a) = start_node("alpha");

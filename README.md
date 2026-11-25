@@ -147,15 +147,56 @@ mrc-check run \
   --start-node './scripts/cluster.py start-node' \
   --ctl './target/release/cluster-ctl --coordinator 127.0.0.1:7000' \
   --router-pid @run/router-6380.pid \
-  --history run/checker.jsonl
+  --seed 11 --history run/checker.jsonl
+./target/release/cluster-ctl --coordinator 127.0.0.1:7000 status
 ./scripts/cluster.py stop
 ```
 
-The default schedule pauses the second router, adds a node while it's paused,
-resumes the router and later drains an initial node. For manual changes under
-load, add `--schedule '' --duration 90s` and run the add/drain commands in
-another terminal while the workload is active. Keep the history if the checker
-fails; `mrc-check check run/checker.jsonl` replays the analysis.
+In the schedule summary, check that `add-node` finished between `SIGSTOP`
+and `SIGCONT` on the second router, and that the later `remove-node`
+succeeded. Final status should show an idle epoch 3.
+
+For a manual run, start a fresh cluster and use the same `mrc-check run`
+command, replacing its last line with
+`--schedule '' --duration 90s --seed 12 --history run/checker-manual.jsonl`.
+Keep the cluster running. After the checker reports its first workload
+progress line, run this in a second terminal:
+
+```sh
+joiner=$(MRC_NODE_SEQ=1 ./scripts/cluster.py start-node)
+./target/release/cluster-ctl --coordinator 127.0.0.1:7000 add-node "$joiner"
+./target/release/cluster-ctl --coordinator 127.0.0.1:7000 status
+# Expect idle epoch 2 with the joiner present.
+```
+
+Wait for the next progress line with a higher operation count, then drain
+from the same terminal:
+
+```sh
+./target/release/cluster-ctl --coordinator 127.0.0.1:7000 remove-node "$joiner"
+./target/release/cluster-ctl --coordinator 127.0.0.1:7000 status
+# Expect idle epoch 3 without the joiner.
+```
+
+Confirm that the workload was still running when both commands finished.
+The empty schedule does not record manual changes in the history, so keep
+the CLI replies and progress lines alongside it. Wait for the final reads
+and `PASS` before cleanup. If a run fails, keep the history and use
+`mrc-check check <history-file>` to replay the analysis.
+
+With `mrc-check` 0.1.0 (course tools commit `c61a64f`), the two scenarios
+passed on loopback with the release build, 128 vnodes/member, two routers,
+16 clients and a target of 2,000 requests/s:
+
+| Scenario | Changes observed | Successful workload ops |
+| --- | --- | ---: |
+| Default, 60 s | Add finished during the pause at 5.17 s; drain finished after resume at 12.27 s | 117,852 |
+| Manual, 90 s | Added at epoch 2 just after 5 s; drained that populated node at epoch 3 just after 10 s | 180,014 |
+
+Neither history had client errors, timeouts, malformed replies or safety
+violations. In each, both routers returned identical quiescent values for
+all 100 strings and 50 lists, with all 15,000 acknowledged pushes present
+exactly once. These runs are evidence for the tested schedules, not a proof.
 
 ### Cleanup and alternate ports
 
@@ -275,10 +316,11 @@ commands follow the [Redis command reference](https://redis.io/docs/latest/comma
 
 Each router caches its own immutable snapshot and refreshes on a typed
 ownership refusal or a connection failure before request submission. Either
-means the command did not run. The router accepts only a newer routing
-version and retries if the refreshed view routes that key to a different
-address. Only a typed fence refusal makes the router back off (10 ms) and refresh
-repeatedly while the destination is unchanged. After attempting to submit a
+means the command did not run. After an ordinary refusal or pre-submission
+failure, retry only if the routing version advanced. This can be safe even at
+the same address: a key may have moved away and back while the refresh was
+pending. Only a typed fence refusal makes the router back off (10 ms) and
+refresh repeatedly without version progress. After attempting to submit a
 command, the router waits for a definitive reply with no application deadline.
 Storage command errors are returned as-is. A transport failure after submission
 was attempted returns an unknown-outcome error without replaying the request.
@@ -466,6 +508,13 @@ waited for the other to send first, and the membership permit stayed busy.
 Read-only discovery now has a deadline; the test verifies the request fails
 without changing the epoch or grants. Transfer writes still have no such
 deadline or implied permission to retry.
+
+The original router retry treated an unchanged destination as an unchanged
+view. A TCP regression paused a view refresh after a real refusal, then
+finished a second membership change that moved the list back to the original
+owner. The router returned an error instead of retrying the refused push.
+It now checks whether the routing version advanced, and the test verifies
+that both routers read the exact resulting list, with the push applied once.
 
 ## Scope
 
