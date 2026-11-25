@@ -5,8 +5,8 @@ planned Tokio cluster has separate storage nodes, routers and one coordinator,
 with key placement on a consistent hash ring. Clients will use RESP2 via
 unmodified `redis-cli`.
 
-This baseline contains only the shared library target and build configuration.
-It has no cluster processes, Redis commands or behavior tests yet.
+The shared library currently implements ring placement and ownership diffs.
+Cluster processes and Redis commands are not implemented yet.
 
 ## Prerequisites
 
@@ -40,6 +40,28 @@ boundaries, and return explicit errors with enough context to diagnose failures
 without logging raw keys or values. Put unit tests next to their modules and
 integration tests for public behavior in `tests/`. Use real TCP for
 cross-process checks.
+
+## Ring placement
+
+`src/ring.rs` builds an immutable ring from unique, nonempty, case-sensitive
+node IDs and a positive vnode count per node. IDs identify nodes independently
+of address resolution. Keep each surviving node's ID and count unchanged when
+adding or removing another node; its vnode positions then stay fixed.
+
+A key's position is seed-0 64-bit XXH3 of its raw bytes. Vnode positions use
+seed-0 XXH3 of the node ID's UTF-8 bytes followed by the zero-based vnode
+ordinal as four big-endian bytes. If positions collide, the smallest
+`(node ID, ordinal)` wins at that point. Rebuilding the ring after a removal
+can reveal a previously shadowed vnode.
+
+Lookup takes the first vnode at or clockwise from the key position, wrapping
+to the first point as needed. Each point covers `(previous, point]`; a single
+point covers the whole ring, and an empty ring returns no owner. The ownership
+diff partitions the ring at the vnode positions from both views and returns
+only intervals where the owner changes. With unchanged survivor configs, a
+join can move keys only to the joiner; a removal can move keys only from the
+leaver. The diff describes placement, not permission to serve or a transfer of
+data.
 
 ## Mini 2 starting point
 

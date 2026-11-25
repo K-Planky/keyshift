@@ -6,5 +6,8 @@ rust-version = "1.99"
 publish = false
 description = "A small, in-memory Redis-compatible cluster"
 
+[dependencies]
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+
 [lints.rust]
 unsafe_code = "forbid"
