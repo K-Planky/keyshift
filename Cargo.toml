@@ -7,7 +7,11 @@ publish = false
 description = "A small, in-memory Redis-compatible cluster"
 
 [dependencies]
+tokio = { version = "1.53.1", features = ["io-util"] }
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+
+[dev-dependencies]
+tokio = { version = "1.53.1", features = ["macros", "net", "rt", "time"] }
 
 [lints.rust]
 unsafe_code = "forbid"

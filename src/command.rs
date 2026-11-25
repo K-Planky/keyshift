@@ -1,0 +1,134 @@
+//! Validate client data commands without inspecting local storage.
+
+use std::mem::take;
+
+use crate::resp::{Reply, Request};
+
+#[derive(Debug)]
+pub enum Command {
+    Key(KeyCommand),
+    /// Keep every occurrence so a router can count repeated keys correctly.
+    Exists(Vec<Vec<u8>>),
+}
+
+/// A validated single-key request. Check ownership of `key()` before executing.
+#[derive(Debug)]
+pub struct KeyCommand {
+    pub(crate) key: Vec<u8>,
+    pub(crate) operation: Operation,
+}
+
+impl KeyCommand {
+    pub fn key(&self) -> &[u8] {
+        &self.key
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum Operation {
+    Get,
+    Set(Vec<u8>),
+    Push { end: End, values: Vec<Vec<u8>> },
+    ListLength,
+    ListRange { start: i64, stop: i64 },
+}
+
+#[derive(Debug)]
+pub(crate) enum End {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum CommandError {
+    Empty,
+    Unknown,
+    Arity(&'static str),
+    InvalidInteger,
+}
+
+impl CommandError {
+    pub fn into_reply(self) -> Reply {
+        let text = match self {
+            Self::Empty => "ERR empty command".to_owned(),
+            Self::Unknown => "ERR unknown command".to_owned(),
+            Self::Arity(name) => format!("ERR wrong number of arguments for '{name}' command"),
+            Self::InvalidInteger => "ERR value is not an integer or out of range".to_owned(),
+        };
+        Reply::Error(text.into_bytes())
+    }
+}
+
+/// Parse the data commands only. PING and SELECT are handled by the router.
+pub fn parse(mut request: Request) -> Result<Command, CommandError> {
+    use Operation::*;
+
+    let [name, args @ ..] = request.as_mut_slice() else {
+        return Err(CommandError::Empty);
+    };
+    // Only the command name is case-insensitive; keys and values are raw bytes.
+    name.make_ascii_uppercase();
+    let (key, operation) = match (name.as_slice(), args) {
+        (b"GET", [key]) => (key, Get),
+        (b"SET", [key, value]) => (key, Set(take(value))),
+        (b"LPUSH" | b"RPUSH", [key, values @ ..]) if !values.is_empty() => {
+            let end = if name == b"LPUSH" {
+                End::Left
+            } else {
+                End::Right
+            };
+            (
+                key,
+                Push {
+                    end,
+                    values: values.iter_mut().map(take).collect(),
+                },
+            )
+        }
+        (b"LLEN", [key]) => (key, ListLength),
+        (b"LRANGE", [key, start, stop]) => (
+            key,
+            ListRange {
+                start: parse_index(start)?,
+                stop: parse_index(stop)?,
+            },
+        ),
+        (b"EXISTS", keys) if !keys.is_empty() => {
+            return Ok(Command::Exists(keys.iter_mut().map(take).collect()));
+        }
+        (name, _) => {
+            let name = match name {
+                b"GET" => "get",
+                b"SET" => "set",
+                b"LPUSH" => "lpush",
+                b"RPUSH" => "rpush",
+                b"LLEN" => "llen",
+                b"LRANGE" => "lrange",
+                b"EXISTS" => "exists",
+                _ => return Err(CommandError::Unknown),
+            };
+            return Err(CommandError::Arity(name));
+        }
+    };
+    Ok(Command::Key(KeyCommand {
+        key: take(key),
+        operation,
+    }))
+}
+
+fn parse_index(bytes: &[u8]) -> Result<i64, CommandError> {
+    if bytes == b"0" {
+        return Ok(0);
+    }
+    // Redis accepts canonical decimal integers, not +1, -0, or leading zeroes.
+    let digits = bytes.strip_prefix(b"-").unwrap_or(bytes);
+    if bytes.len() > 20
+        || !matches!(digits, [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
+    {
+        return Err(CommandError::InvalidInteger);
+    }
+    str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .ok_or(CommandError::InvalidInteger)
+}

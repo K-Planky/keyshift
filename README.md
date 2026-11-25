@@ -5,8 +5,9 @@ planned Tokio cluster has separate storage nodes, routers and one coordinator,
 with key placement on a consistent hash ring. Clients will use RESP2 via
 unmodified `redis-cli`.
 
-The shared library currently implements ring placement and ownership diffs.
-Cluster processes and Redis commands are not implemented yet.
+The shared library implements ring placement, RESP2 request framing and reply
+encoding, and local Redis data commands. There are no runnable cluster
+processes yet.
 
 ## Prerequisites
 
@@ -66,16 +67,31 @@ data.
 ## Mini 2 starting point
 
 [Keyper, the Mini 2 submission](https://github.com/K-Planky/keyper/tree/ac9b59d1f6c3424bfff8a08cae28e344430d1539),
-has a self-contained binary-safe RESP2 request reader and reply encoder in
-`src/resp.rs`. Adapt that module and its framing tests for the router. Use
-Keyper's byte-keyed map and deque-backed lists as a reference for the new local
-store, including push ordering and counting repeated keys in `EXISTS`.
-Keyper already covers bare `SET`, `GET`, `LPUSH`, `RPUSH`, `LLEN` and
-`EXISTS`; implement `LRANGE` against the
-[Redis command reference](https://redis.io/docs/latest/commands/lrange/).
-Do not carry over Mini 2's process-wide state owner, transactions, scripting,
-blocking pops, pipelining or multiple databases. Keyshift does not require
-a Keyper checkout or the course reference server.
+provided the RESP2 codec and framing tests adapted in `src/resp.rs` and
+its tests, and informed the byte-keyed map and deque-backed lists in
+`src/store.rs`. Keyshift does not require a Keyper checkout or the course
+reference server.
+
+## Local data and RESP2
+
+The codec accepts arrays of non-null bulk strings, up to 1,024 arguments,
+8 MiB per bulk string and 16 MiB per request (including framing). Keys and
+values may be empty or contain arbitrary bytes. `src/command.rs` validates
+`GET`, bare `SET`, `LPUSH`, `RPUSH`, `LLEN`, inclusive `LRANGE` with negative
+indices, and `EXISTS` (including repeated keys) before dispatch.
+`src/store.rs` only executes local operations; network callers must check
+serving rights for every key before access. No storage listener is exposed.
+`PING` and `SELECT` will be router-local. The data commands follow the
+[Redis command reference](https://redis.io/docs/latest/commands/).
+
+## Where AI got it wrong
+
+The initial RESP2 adaptation waited for both bytes of the bulk terminator
+before validating either. A loopback test sent a complete payload followed
+by `x` instead of `\r` and kept the connection open. The test timed out:
+the decoder was waiting for another byte even though the request was
+already invalid. It now checks `\r` before reading `\n`; the test verifies
+immediate rejection and still distinguishes a valid but truncated prefix.
 
 ## Scope
 
