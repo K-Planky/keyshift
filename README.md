@@ -84,6 +84,151 @@ serving rights for every key before access. No storage listener is exposed.
 `PING` and `SELECT` will be router-local. The data commands follow the
 [Redis command reference](https://redis.io/docs/latest/commands/).
 
+## Proposed ownership and migration protocol
+
+This is the design for the cluster processes, not behavior implemented by the
+current library. The coordinator serializes changes and computes disjoint
+`Ring::changes_to` intervals from committed epoch `E` to pending epoch `E+1`.
+It bootstraps a nonempty ring on empty nodes and publishes the initial view
+only after those nodes acknowledge their grants. Uninitialized nodes cannot
+serve. A join needs a reachable, empty node without serving grants; a drain
+needs a remaining owner. Invalid and overlapping requests have no effect.
+
+### Placement is not permission
+
+A router's view tells it where to *try*. At the storage node, hash each key
+(including one that does not exist) and check the **local serving grant** before
+any data access. The installed ring grants its owner each interval by default;
+explicit per-range fences and activations override that default during a move.
+Preparing `E+1` changes no grants. A data request carries the router's chosen
+epoch for diagnostics, not as authority: a stale epoch is harmless if the node
+still serves the key, and a matching epoch is no excuse to serve a fenced or
+staged range. For `EXISTS`, the router sums guarded single-key counts, including
+repeated keys, without promising a multi-key snapshot.
+
+### Move one interval at a time
+
+1. **Prepare.** Install the same pending view on old and new participants,
+   including the exact donor/receiver pairs. The coordinator advances ranges in
+   diff order. Range messages name the pending epoch, exact interval and
+   participants. Reject out-of-phase control messages: a late prepare, install
+   or finalize cannot reopen a fence, reinstall data over a serving copy, or
+   move the epoch backward.
+2. **Fence the donor.** Checking the grant and registering an admitted command
+   are atomic with respect to closing the fence. Execute local operations on
+   each key serially. A command admitted before the fence remains registered
+   until it finishes its local operation and captures its reply; commands
+   checking after the fence are refused before execution. The donor
+   acknowledges the fence after admitted operations on that interval finish,
+   not after their replies reach the routers. The fence stays closed for the
+   rest of the change.
+3. **Stage the image.** Stream the frozen interval from donor to receiver.
+   Include every key present once draining finishes, exact string bytes, and
+   every list item in order. The receiver acknowledges a complete image
+   (including an empty one); partial or complete staged data is invisible to
+   commands until activation. Stream bounded binary records rather than
+   requiring a whole range or arbitrarily long list to fit in one client frame.
+4. **Activate, publish, clean up.** Only after both the drained-fence and
+   complete-image acknowledgements may the coordinator tell the receiver to
+   activate. The staged image becomes live atomically with granting admission
+   at the receiver. Once it acknowledges activation, the coordinator advertises
+   that interval at its new owner and tells the donor to delete its frozen
+   copy. Deletion is not a grant change. Repeat for the next interval. Once
+   all intervals are active and donor cleanup is acknowledged, install the
+   final ring on all participants (including the leaver, if any). Fold the
+   overrides into the base view without changing who serves. After those
+   acknowledgements the coordinator publishes committed `E+1` and the CLI can
+   report success. A drained node then owns and holds no keys.
+
+For a key moving from A to B, “finish” below means a previously admitted local
+operation may complete, not that its reply must already be on the wire:
+
+| Phase | A (donor) | B (receiver) | Where a fresh routing view sends the key |
+| --- | --- | --- | --- |
+| Prepared, even if only B knows `E+1` yet | Admit and execute | Refuse | A |
+| Fenced, admitted operations draining | Finish admitted only; refuse new | Refuse | A |
+| Drained; image in transit or staged | Refuse, even with data and epoch `E` | Refuse, even with image and epoch `E+1` | A |
+| Activated, acknowledgement not yet published | Refuse | Admit and execute | A |
+| Range advertised; cleanup or finalization underway | Refuse | Admit and execute | B |
+| `E+1` committed | Refuse if still running | Admit and execute | B |
+
+No activation can overlap donor execution. The receiver starts from the
+complete state left by the last admitted donor operation on each key. Later
+writes run only on the receiver. A write reply is produced only after local
+execution and can arrive after cutover without losing the write. For lists,
+this preserves the order and multiplicity of pushes, not just the length.
+
+The coordinator can expose a coherent routing snapshot as the committed ring
+plus the pending ring and the ready prefix of ordered changed intervals. Only
+that prefix routes to the pending owners. Routers cache their own snapshots and
+never replace one with an older `(committed epoch, ready prefix length)`.
+Keep routing and status available while waiting on transfer RPCs. The fence
+covers a diff interval, not a node or all ranges in the change. Track admitted
+operations by hash so the fence can wait only for those in its interval. Index
+stored keys by hash (with raw keys distinguishing collisions) so the copy and
+cleanup need not scan unrelated data. Stage and clean up in bounded batches;
+activation should open a gate, not copy data under a shared lock. Keep shared
+admission/index sections short; never hold a shared guard while waiting for
+commands to drain, streaming, or waiting on TCP. Use independent exchanges for
+unrelated requests so a slow moving-key reply cannot block traffic to the same
+node. Freeze-and-copy stalls only that interval, but a large list, skewed
+interval, or slow link can stretch the stall. Small vnode intervals help, but
+there is no fixed latency bound. Measure both moving and unaffected keys.
+
+### TCP and retry rules
+
+Clients speak RESP2 to routers; control and guarded data exchanges use a
+small typed, framed protocol on trusted internal TCP endpoints. A storage
+response is either the command's Redis reply (including Redis errors) or a
+separate `NotServing` refusal, which guarantees the command did not execute.
+On refusal, fetch a routing snapshot and try the indicated owner again. If the
+range is still frozen, back off briefly and refresh again. A connection failure
+before submission (such as a stopped leaver's address) also permits a refresh
+and retry. Once a request may have reached a node, wait for its reply: slowness
+or a timeout is not permission to replay it. An unexpected transport failure
+with no definitive reply is an unknown outcome, not a redirect or success.
+Likewise, a missing control acknowledgement does not advance a phase; on an
+unexpected transfer failure after fencing, report the phase and leave the
+change incomplete (no new membership change) rather than reopening the donor
+or discarding the image. Include the epoch, phase and peer in diagnostics,
+not the raw keys or values.
+
+Use one data RPC per internal TCP connection. The router sends only
+once an accepted handler signals it is ready, so a connection closed before
+that signal has submitted nothing. Removing a node does not terminate it or
+wait for routers. On orderly shutdown, stop accepting connections and let
+ready handlers finish their exchanges, including any old replies or new
+refusals. A paused peer can delay handler shutdown, not membership completion.
+Forcibly killing a node mid-RPC is outside the no-crash model and does not
+make an ambiguous write retryable.
+
+### Cutover traces to turn into tests
+
+- **Push reply in flight.** A applies `RPUSH k x`, then the reply stalls. The
+  fence waits for local execution, not the reply. B starts with `x` already in
+  the list and can append `y`. The late reply succeeds without replay;
+  quiescent reads see `x` once, before `y`. Likewise, a late `SET` reply does
+  not cause a replay that overwrites a newer value on B.
+- **Creation while copying.** `k` is absent when A fences its interval. A
+  delayed `SET k v` arriving during copy is refused even though there is no
+  entry to lock. B refuses it until activation. The refreshed retry creates
+  `k` on B. If A had admitted the `SET` before the fence instead, it would
+  drain into the image, and that request would not be replayed.
+- **Delayed old-owner request.** After activation, send to A with epoch `E`
+  while A still has the bytes. A refuses both reads and mutations. Refresh
+  locates B; a refused push applied nothing at A and applies once at B. A probe
+  to B before activation also refuses, even with `E+1` and a full image.
+- **Router paused through cutover.** Pause a router with an old snapshot. No
+  phase needs its participation. On resume, a fresh request to the old owner
+  gets a refusal or fails before submission if the leaver has stopped. Refresh
+  finds the new owner. If an admitted reply was already in flight, wait for it
+  instead. Both routers read the final values once writes and the move settle.
+- **Same node, unrelated key.** Hold a transfer after fencing. A separate
+  request on an unchanged interval at the donor still completes before the
+  hold is released; a moving-key request cannot execute there. Release the
+  transfer, then verify the moving request finishes and check exact bytes and
+  list contents, not just placement or key counts.
+
 ## Where AI got it wrong
 
 The initial RESP2 adaptation waited for both bytes of the bulk terminator
