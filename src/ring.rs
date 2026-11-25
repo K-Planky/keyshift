@@ -52,6 +52,26 @@ impl HashRange {
             self.start_exclusive < position || position <= self.end_inclusive
         }
     }
+
+    /// Non-wrapping inclusive segments in index order, low positions first.
+    pub(crate) fn segments(self) -> impl Iterator<Item = (u64, u64)> {
+        let Self {
+            start_exclusive: start,
+            end_inclusive: end,
+        } = self;
+        if start == end {
+            [Some((0, u64::MAX)), None]
+        } else if start < end {
+            [Some((start + 1, end)), None]
+        } else {
+            [
+                Some((0, end)),
+                start.checked_add(1).map(|lo| (lo, u64::MAX)),
+            ]
+        }
+        .into_iter()
+        .flatten()
+    }
 }
 
 /// A range whose owner differs between two ring views. `None` means no owner.

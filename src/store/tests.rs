@@ -7,16 +7,77 @@ type Case<'a> = (&'a [&'a [u8]], &'a [u8]);
 fn run(store: &mut Store, cases: &[Case<'_>]) {
     for &(args, expected) in cases {
         let reply = match command::parse(args.iter().map(|arg| arg.to_vec()).collect()) {
-            Ok(Command::Key(command)) => store.execute_key(command),
-            Ok(Command::Exists(keys)) => store.exists(&keys),
+            Ok(Command::Key(command)) => {
+                let key = indexed(&command.key);
+                if let Some(cell) = store.get(&key) {
+                    cell.try_lock().unwrap().execute(command.operation)
+                } else {
+                    let (value, reply) = Value::on_absent(command.operation);
+                    if let Some(value) = value {
+                        assert!(store.insert(key, value));
+                    }
+                    reply
+                }
+            }
+            Ok(Command::Exists(keys)) => Reply::Integer(
+                keys.iter()
+                    .filter(|key| store.get(&indexed(key)).is_some())
+                    .count() as i64,
+            ),
             Err(error) => error.into_reply(),
         };
         assert_eq!(reply.encode(), expected, "args: {args:?}");
     }
 }
 
+fn indexed(key: &[u8]) -> IndexedKey {
+    (crate::ring::hash_key(key), Arc::from(key))
+}
+
 const WRONG_TYPE: &[u8] = b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 const INVALID_INTEGER: &[u8] = b"-ERR value is not an integer or out of range\r\n";
+
+#[test]
+fn range_cursor_honors_wrap_endpoints_and_distinguishes_hash_collisions() {
+    let mut store = Store::default();
+    let keys: Vec<IndexedKey> = [
+        (0, &b""[..]),
+        (2, b"a"),
+        (2, b"b"),
+        (4, b""),
+        (u64::MAX, b"z"),
+    ]
+    .into_iter()
+    .map(|(hash, key)| (hash, key.into()))
+    .collect();
+    for key in &keys {
+        assert!(store.insert(key.clone(), Value::String(vec![])));
+    }
+    for (start, end, included) in [
+        (4, 2, &[0, 1, 2, 4][..]),
+        (0, 4, &[1, 2, 3][..]),
+        (8, 8, &[0, 1, 2, 3, 4][..]),
+        (u64::MAX, 0, &[0][..]),
+    ] {
+        let range = HashRange {
+            start_exclusive: start,
+            end_inclusive: end,
+        };
+        let mut cursor = None;
+        let mut seen = Vec::new();
+        while let Some((key, _)) = store.next_in(range, cursor.as_ref()) {
+            seen.push(key.clone());
+            cursor = Some(key);
+        }
+        assert_eq!(
+            seen,
+            included
+                .iter()
+                .map(|&i| keys[i].clone())
+                .collect::<Vec<_>>()
+        );
+    }
+}
 
 #[test]
 fn strings_and_existence_distinguish_raw_empty_and_missing_bytes() {

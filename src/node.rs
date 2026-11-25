@@ -1,16 +1,22 @@
 //! Storage RPCs and the local authorization boundary.
 
-use std::{io, net::SocketAddr, sync::Arc};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::{io, net::SocketAddr};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::Notify;
 
 use crate::cluster::{Endpoint, INITIAL_EPOCH, View, check_id};
-use crate::command::{self, Command};
+use crate::command::{self, Command, Operation};
 use crate::resp::Reply;
-use crate::store::Store;
+use crate::ring::hash_key;
+use crate::store::{IndexedKey, Store, Value, ValueCell};
 use crate::wire::{self, Connection, NODE_READY, invalid, parse_field};
+
+pub mod handoff;
+use handoff::{LocalMove, Phase};
 
 /// A refusal guarantees no data was accessed, unlike a transport error.
 #[derive(Debug, PartialEq, Eq)]
@@ -19,6 +25,9 @@ pub enum DataReply {
     Redis(Vec<u8>),
     /// Epoch of the installed view, or zero on an uninitialized node.
     NotServing { epoch: u64 },
+    /// A fenced donor refused before execution. Refresh even if the route has
+    /// not changed yet. Epoch names the pending handoff, not a routing grant.
+    Moving { epoch: u64 },
 }
 
 #[derive(Debug)]
@@ -78,6 +87,9 @@ async fn read_data_reply(conn: &mut Connection) -> io::Result<DataReply> {
         b'N' => Ok(DataReply::NotServing {
             epoch: conn.read_u64().await?,
         }),
+        b'F' => Ok(DataReply::Moving {
+            epoch: conn.read_u64().await?,
+        }),
         b'R' => {
             let len = conn.read_u64().await?;
             // List replies can exceed request limits. Read incrementally rather
@@ -130,15 +142,67 @@ pub(crate) async fn count(endpoint: &Endpoint, epoch: u64) -> io::Result<u64> {
     parse_field(count)
 }
 
-struct State {
+struct Node {
     id: String,
+    state: Mutex<State>,
+    drained: Notify,
+}
+
+#[derive(Default)]
+struct State {
     installed: Option<View>,
     store: Store,
+    // Only in-flight operations, ordered by hash for an interval-local drain.
+    active: BTreeMap<u64, usize>,
+    moving: Option<LocalMove>,
+}
+
+#[derive(Debug)]
+enum Refusal {
+    NotServing(u64),
+    Moving(u64),
+}
+
+enum Admission<'a> {
+    Complete(Reply),
+    Queued(Admitted<'a>, Operation),
+}
+
+struct Admitted<'a> {
+    node: &'a Node,
+    hash: u64,
+    value: ValueCell,
+}
+
+impl Admitted<'_> {
+    async fn execute(self, operation: Operation) -> Reply {
+        // Drop the value guard before releasing the admission, with the reply
+        // already captured. Sending it does not participate in the drain.
+        let mut value = self.value.lock().await;
+        value.execute(operation)
+    }
+}
+
+impl Drop for Admitted<'_> {
+    fn drop(&mut self) {
+        let mut state = self.node.lock();
+        let count = state.active.get_mut(&self.hash).expect("active admission");
+        *count -= 1;
+        if *count == 0 {
+            state.active.remove(&self.hash);
+        }
+        if state.moving.as_ref().is_some_and(|moving| {
+            moving.phase == Phase::Fencing && moving.handoff.range.contains(self.hash)
+        }) {
+            // One fence waiter. notify_one stores a permit if it hasn't waited yet.
+            self.node.drained.notify_one();
+        }
+    }
 }
 
 impl State {
-    fn install_initial(&mut self, view: View) -> io::Result<()> {
-        if view.epoch() != INITIAL_EPOCH || view.endpoint(&self.id).is_none() {
+    fn install_initial(&mut self, view: View, id: &str) -> io::Result<()> {
+        if view.epoch() != INITIAL_EPOCH || view.endpoint(id).is_none() {
             return Err(invalid(
                 "bootstrap requires the initial epoch and a grant for this node ID",
             ));
@@ -150,6 +214,8 @@ impl State {
                     "refusing to replace a node's installed view with bootstrap",
                 ));
             }
+        } else if self.moving.is_some() {
+            return Err(invalid("refusing bootstrap during a handoff"));
         } else {
             self.installed = Some(view);
         }
@@ -160,64 +226,123 @@ impl State {
         self.installed.as_ref().map_or(0, View::epoch)
     }
 
-    fn execute(&mut self, command: Command) -> Result<Reply, u64> {
-        let key = match &command {
-            Command::Key(command) => command.key(),
-            Command::Exists(keys) if keys.len() == 1 => &keys[0],
-            Command::Exists(_) => {
-                return Ok(Reply::Error(
-                    b"ERR storage requires single-key EXISTS".to_vec(),
-                ));
+    fn check_grant(&self, id: &str, hash: u64) -> Result<(), Refusal> {
+        if let Some(moving) = &self.moving
+            && moving.handoff.range.contains(hash)
+        {
+            match moving.phase {
+                Phase::Fencing
+                | Phase::Drained
+                | Phase::Copying
+                | Phase::Copied
+                | Phase::Cleaning
+                | Phase::Cleaned => {
+                    return Err(Refusal::Moving(moving.handoff.epoch));
+                }
+                Phase::Active => return Ok(()),
+                _ => {} // The prepared donor still serves; staging grants nothing.
             }
-        };
-        // Grant check and entire local operation share the same critical section.
-        // Check before consulting the store, including for absent keys.
+        }
         let owner = self
             .installed
             .as_ref()
-            .and_then(|view| view.ring().owner(key));
-        if owner != Some(self.id.as_str()) {
-            return Err(self.epoch());
+            .and_then(|view| view.ring().owner_at(hash));
+        if owner == Some(id) {
+            Ok(())
+        } else {
+            Err(Refusal::NotServing(self.epoch()))
         }
-        Ok(match command {
-            Command::Key(command) => self.store.execute_key(command),
-            Command::Exists(keys) => self.store.exists(&keys),
-        })
+    }
+}
+
+impl Node {
+    fn new(id: String) -> Self {
+        Self {
+            id,
+            state: Mutex::default(),
+            drained: Notify::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // Never hold this index/admission guard across an await or a value lock.
+        self.state.lock().expect("storage admission state poisoned")
+    }
+
+    fn admit(&self, key: IndexedKey, operation: Operation) -> Result<Admission<'_>, Refusal> {
+        let mut state = self.lock();
+        let hash = key.0;
+        state.check_grant(&self.id, hash)?;
+        if let Some(value) = state.store.get(&key) {
+            *state.active.entry(hash).or_default() += 1;
+            Ok(Admission::Queued(
+                Admitted {
+                    node: self,
+                    hash,
+                    value,
+                },
+                operation,
+            ))
+        } else {
+            let (value, reply) = Value::on_absent(operation);
+            if let Some(value) = value {
+                state.store.insert(key, value);
+            }
+            Ok(Admission::Complete(reply))
+        }
+    }
+
+    async fn execute(&self, command: Command) -> Result<Reply, Refusal> {
+        match command {
+            Command::Key(command) => {
+                let key = (hash_key(&command.key), Arc::from(command.key));
+                match self.admit(key, command.operation)? {
+                    Admission::Queued(admitted, operation) => Ok(admitted.execute(operation).await),
+                    Admission::Complete(reply) => Ok(reply),
+                }
+            }
+            Command::Exists(mut keys) if keys.len() == 1 => {
+                let key = keys.pop().expect("one EXISTS key");
+                let key = (hash_key(&key), Arc::from(key));
+                let state = self.lock();
+                state.check_grant(&self.id, key.0)?;
+                // Entry creation is atomic with admission; commands never delete.
+                Ok(Reply::Integer(i64::from(state.store.get(&key).is_some())))
+            }
+            Command::Exists(_) => Ok(Reply::Error(
+                b"ERR storage requires single-key EXISTS".to_vec(),
+            )),
+        }
     }
 }
 
 pub async fn run(listener: TcpListener, id: String) -> io::Result<()> {
     check_id(&id)?;
     println!("storage-node listening {}", listener.local_addr()?);
-    let state = Arc::new(Mutex::new(State {
-        id,
-        installed: None,
-        store: Store::default(),
-    }));
+    let node = Arc::new(Node::new(id));
     wire::serve(listener, "storage-node", NODE_READY, move |conn| {
-        handle(conn, state.clone())
+        handle(conn, node.clone())
     })
     .await
 }
 
-async fn handle(mut conn: Connection, state: Arc<Mutex<State>>) -> io::Result<()> {
+async fn handle(mut conn: Connection, node: Arc<Node>) -> io::Result<()> {
     let header = wire::read_frame(&mut conn).await?;
     match header.as_slice() {
         [tag, target] if tag == b"BOOTSTRAP" => {
             let fields = wire::read_frame(&mut conn).await?;
             let view = View::from_fields(fields);
             let result = {
-                let mut state = state.lock().await;
-                check_target(target, &state)
-                    .and_then(|()| state.install_initial(view?))
+                check_target(target, &node.id)
+                    .and_then(|()| node.lock().install_initial(view?, &node.id))
                     .map(|()| vec![])
             };
             wire::write_result(&mut conn, result).await
         }
         [tag, target] if tag == b"COUNT" => {
             let result = {
-                let state = state.lock().await;
-                check_target(target, &state).map(|()| {
+                let state = node.lock();
+                check_target(target, &node.id).map(|()| {
                     vec![
                         state.epoch().to_string().into_bytes(),
                         state.store.key_count().to_string().into_bytes(),
@@ -230,7 +355,7 @@ async fn handle(mut conn: Connection, state: Arc<Mutex<State>>) -> io::Result<()
             let epoch: u64 = parse_field(epoch)?;
             let request = wire::read_frame(&mut conn).await?;
             let reply = match command::parse(request) {
-                Ok(command) => state.lock().await.execute(command),
+                Ok(command) => node.execute(command).await,
                 Err(error) => Ok(error.into_reply()),
             };
             // Do not hold a store guard while encoding or sending the reply.
@@ -240,21 +365,18 @@ async fn handle(mut conn: Connection, state: Arc<Mutex<State>>) -> io::Result<()
                 ))
             })
         }
-        _ => wire::write_result(&mut conn, Err(invalid("unknown or malformed storage RPC"))).await,
+        _ => handoff::handle(&mut conn, &node, header).await,
     }
 }
 
-fn check_target(target: &[u8], state: &State) -> io::Result<()> {
-    if target != state.id.as_bytes() {
-        return Err(invalid(format!(
-            "RPC target does not match node ID {}",
-            state.id
-        )));
+fn check_target(target: &[u8], id: &str) -> io::Result<()> {
+    if target != id.as_bytes() {
+        return Err(invalid(format!("RPC target does not match node ID {id}")));
     }
     Ok(())
 }
 
-async fn write_data_reply(conn: &mut Connection, reply: Result<Reply, u64>) -> io::Result<()> {
+async fn write_data_reply(conn: &mut Connection, reply: Result<Reply, Refusal>) -> io::Result<()> {
     match reply {
         Ok(reply) => {
             let bytes = reply.encode();
@@ -262,8 +384,12 @@ async fn write_data_reply(conn: &mut Connection, reply: Result<Reply, u64>) -> i
             conn.write_u64(bytes.len() as u64).await?;
             conn.write_all(&bytes).await
         }
-        Err(epoch) => {
+        Err(Refusal::NotServing(epoch)) => {
             conn.write_u8(b'N').await?;
+            conn.write_u64(epoch).await
+        }
+        Err(Refusal::Moving(epoch)) => {
+            conn.write_u8(b'F').await?;
             conn.write_u64(epoch).await
         }
     }

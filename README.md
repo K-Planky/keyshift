@@ -147,34 +147,40 @@ values may be empty or contain arbitrary bytes. `src/command.rs` validates
 `GET`, bare `SET`, `LPUSH`, `RPUSH`, `LLEN`, inclusive `LRANGE` with negative
 indices, and `EXISTS` (including repeated keys) before dispatch.
 `src/store.rs` only executes local operations. `src/node.rs` is the network
-boundary: it checks the local grant and executes under one guard, then releases
-it before writing the reply. Network storage accepts only single-key commands,
-including single-key `EXISTS`. `src/router.rs` validates client commands and
+boundary: it checks the local grant before admitting a command. Existing-key
+operations hold only their own value lock during execution, and release their
+admission before sending the reply. Network storage accepts only single-key
+commands, including single-key `EXISTS`. `src/router.rs` validates client commands and
 sums single-key `EXISTS` replies from the respective owners. Each argument counts,
 including repeat occurrences; the result is not a multi-key snapshot. `PING`
 (with or without a message) and `SELECT` (only DB 0) are router-local. The
 commands follow the [Redis command reference](https://redis.io/docs/latest/commands/).
 
-### Static router retries
+### Router retries
 
 Each router caches its own immutable snapshot and refreshes on a typed
 ownership refusal or a connection failure before request submission. Either
 means the command did not run. The router accepts only a newer epoch and tries
-again once if the refreshed view routes that key to a different address. An
-unchanged destination in the static cluster is an error, not a reason to spin.
-After attempting to submit the command, the router waits for the reply with no
-application deadline. Storage command errors are returned as-is. A transport
-failure after submission was attempted returns an unknown-outcome error without
-replaying the request. Other client connections can make progress while one
-waits. The live protocol below will need to wait through temporary fences.
+again once if the refreshed view routes that key to a different address.
+Only a typed fence refusal makes the router back off (10 ms) and refresh
+repeatedly while the destination is unchanged. After attempting to submit a
+command, the router waits for a definitive reply with no application deadline.
+Storage command errors are returned as-is. A transport failure after submission
+was attempted returns an unknown-outcome error without replaying the request.
+Other client connections can make progress while one waits.
 
-## Proposed ownership and migration protocol
+## Ownership and migration protocol
 
-Bootstrap and static ownership checks are implemented. The live handoff
-below is still a design: the coordinator will serialize changes and compute
-disjoint `Ring::changes_to` intervals from committed epoch `E` to pending
-epoch `E+1`. A join needs a reachable, empty node without serving grants; a
-drain needs a remaining owner. Invalid and overlapping requests have no effect.
+The storage nodes implement one range handoff over TCP (`src/node/handoff.rs`),
+from preparation through donor cleanup. The process test
+`cargo test --locked --test cluster_tcp handoff::` uses a test-only view
+publisher to hold and release the move. The production coordinator still
+serves only the initial view. The plan below includes the remaining work:
+serialize membership changes, compute disjoint `Ring::changes_to` intervals
+from committed epoch `E` to pending epoch `E+1`, publish routing incrementally,
+and install the final view on all participants. A join needs a reachable,
+empty node without serving grants; a drain needs a remaining owner. Invalid
+and overlapping membership requests must have no effect.
 
 ### Placement is not permission
 
@@ -190,12 +196,12 @@ repeated keys, without promising a multi-key snapshot.
 
 ### Move one interval at a time
 
-1. **Prepare.** Install the same pending view on old and new participants,
-   including the exact donor/receiver pairs. The coordinator advances ranges in
-   diff order. Range messages name the pending epoch, exact interval and
-   participants. Reject out-of-phase control messages: a late prepare, install
-   or finalize cannot reopen a fence, reinstall data over a serving copy, or
-   move the epoch backward.
+1. **Prepare.** Give both peers the same base and pending views to validate
+   the exact donor/receiver pair and changed interval. Preparation changes no
+   grants. The future coordinator advances ranges in diff order. Range
+   messages name the pending epoch, exact interval and participants. Reject
+   out-of-phase messages: a late prepare, install or finalize cannot reopen a
+   fence, reinstall data over a serving copy, or move the epoch backward.
 2. **Fence the donor.** Checking the grant and registering an admitted command
    are atomic with respect to closing the fence. Execute local operations on
    each key serially. A command admitted before the fence remains registered
@@ -205,17 +211,19 @@ repeated keys, without promising a multi-key snapshot.
    not after their replies reach the routers. The fence stays closed for the
    rest of the change.
 3. **Stage the image.** Stream the frozen interval from donor to receiver.
-   Include every key present once draining finishes, exact string bytes, and
-   every list item in order. The receiver acknowledges a complete image
-   (including an empty one); partial or complete staged data is invisible to
-   commands until activation. Stream bounded binary records rather than
-   requiring a whole range or arbitrarily long list to fit in one client frame.
+   The receiver opens a separate copy exchange with the drained donor.
+   The donor streams every key present once draining finishes, exact string
+   bytes, and every list item in order. It sends one bounded RESP2 record at
+   a time (including one per list item). The receiver acknowledges only after
+   the image terminator arrives; partial or complete staged bytes in its store
+   remain invisible to commands until activation.
 4. **Activate, publish, clean up.** Only after both the drained-fence and
    complete-image acknowledgements may the coordinator tell the receiver to
    activate. The staged image becomes live atomically with granting admission
    at the receiver. Once it acknowledges activation, the coordinator advertises
    that interval at its new owner and tells the donor to delete its frozen
-   copy. Deletion is not a grant change. Repeat for the next interval. Once
+   copy. The donor also checks the receiver's active grant before deleting.
+   Deletion is not a grant change. Repeat for the next interval. Once
    all intervals are active and donor cleanup is acknowledged, install the
    final ring on all participants (including the leaver, if any). Fold the
    overrides into the base view without changing who serves. After those
@@ -261,16 +269,14 @@ there is no fixed latency bound. Measure both moving and unaffected keys.
 
 Internal control fields and data commands are framed as RESP2 arrays of
 bulk strings. Each exchange starts with a role-specific readiness marker.
-Data replies have a distinct tag: either a length-prefixed Redis reply
-(including Redis errors) or `NotServing` with the local epoch (zero before
-bootstrap). A refusal guarantees the command did not execute. The static
-router refreshes as described above. During a live move, if the range is still
-frozen after refresh, the router will back off briefly and refresh again. A
-connection failure before submission (such as a stopped leaver's address) also
-permits a refresh and retry. Once a request may have reached a node, wait for
-its reply: slowness or a timeout is not permission to replay it. An unexpected
-transport failure with no definitive reply is an unknown outcome, not a redirect
-or success.
+Data reply tags distinguish a length-prefixed Redis reply (including Redis
+errors), `NotServing` with the base epoch (zero before bootstrap), and `Moving`
+with the pending epoch at a fenced donor. Either refusal guarantees the
+command did not execute. A connection failure before submission (such as a
+stopped leaver's address) also permits a refresh and retry. Once a request
+may have reached a node, wait for its reply: slowness or a timeout is not
+permission to replay it. An unexpected transport failure with no definitive
+reply is an unknown outcome, not a redirect or success.
 Likewise, a missing control acknowledgement does not advance a phase; on an
 unexpected transfer failure after fencing, report the phase and leave the
 change incomplete (no new membership change) rather than reopening the donor
@@ -286,7 +292,7 @@ refusals. A paused peer can delay handler shutdown, not membership completion.
 Forcibly killing a node mid-RPC is outside the no-crash model and does not
 make an ambiguous write retryable.
 
-### Cutover traces to turn into tests
+### Cutover traces
 
 - **Push reply in flight.** A applies `RPUSH k x`, then the reply stalls. The
   fence waits for local execution, not the reply. B starts with `x` already in
@@ -328,6 +334,13 @@ socket as a storage node. The coordinator connected to itself and waited for
 a storage readiness marker it would never send; the test timed out. It now
 closes incoming connections while bootstrapping, so the same configuration
 fails with the offending node's address instead of hanging.
+
+The first handoff implementation marked the receiver `Receiving` before
+asking the donor to copy. An out-of-order stage request was refused by the
+unfenced donor, but a later valid stage got stuck on that receiver state.
+The TCP phase test reproduced the failure. The receiver now changes phase
+only after the donor accepts the copy, and the test checks that the same
+handoff can proceed after the early refusal.
 
 ## Scope
 

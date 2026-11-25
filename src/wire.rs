@@ -67,13 +67,14 @@ where
     }
 }
 
-pub(crate) fn append_frame(encoded: &mut Vec<u8>, fields: &[Vec<u8>]) -> io::Result<()> {
+pub(crate) fn append_frame(encoded: &mut Vec<u8>, fields: &[impl AsRef<[u8]>]) -> io::Result<()> {
     if fields.len() > resp::MAX_ARGUMENTS {
         return Err(invalid("too many fields in internal frame"));
     }
     let start = encoded.len();
     encoded.extend_from_slice(format!("*{}\r\n", fields.len()).as_bytes());
     for field in fields {
+        let field = field.as_ref();
         let header = format!("${}\r\n", field.len());
         if field.len() > resp::MAX_BULK_BYTES
             || encoded.len() - start + header.len() + field.len() + 2 > resp::MAX_FRAME_BYTES
@@ -88,8 +89,15 @@ pub(crate) fn append_frame(encoded: &mut Vec<u8>, fields: &[Vec<u8>]) -> io::Res
 }
 
 pub(crate) async fn write_frame(conn: &mut Connection, fields: Request) -> io::Result<()> {
+    write_fields(conn, &fields).await
+}
+
+pub(crate) async fn write_fields(
+    conn: &mut Connection,
+    fields: &[impl AsRef<[u8]>],
+) -> io::Result<()> {
     let mut encoded = Vec::new();
-    append_frame(&mut encoded, &fields)?;
+    append_frame(&mut encoded, fields)?;
     conn.write_all(&encoded).await
 }
 

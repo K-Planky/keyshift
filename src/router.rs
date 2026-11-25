@@ -1,6 +1,6 @@
 //! RESP2 client sessions and refusal-driven routing through a cached view.
 
-use std::{io, mem::take, net::SocketAddr, sync::Arc};
+use std::{io, mem::take, net::SocketAddr, sync::Arc, time::Duration};
 
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -106,6 +106,17 @@ impl Router {
             let addr = destination(&view, key)?;
             let reason = match node::request(addr, epoch, request).await {
                 Ok(DataReply::Redis(reply)) => return Ok(reply),
+                Ok(DataReply::Moving { epoch: pending }) => {
+                    // Only the typed fence refusal authorizes waiting through
+                    // an unchanged route. Never resend after an ambiguous reply.
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    view = self.refresh().await.map_err(|error| io::Error::other(format!(
+                        "ERR storage {addr} fenced for epoch {pending}; refreshing from {}: {error}",
+                        self.coordinator
+                    )))?;
+                    refreshed = false;
+                    continue;
+                }
                 Ok(DataReply::NotServing { epoch }) => {
                     format!("node refused at local epoch {epoch}")
                 }

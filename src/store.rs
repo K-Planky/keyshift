@@ -1,76 +1,122 @@
 //! In-memory values only. Callers must enforce ownership before accessing a key.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque, btree_map::Entry};
+use std::ops::Bound::{Excluded, Included, Unbounded};
+use std::sync::Arc;
 
-use crate::command::{End, KeyCommand, Operation};
+use tokio::sync::Mutex;
+
+use crate::command::{End, Operation};
 use crate::resp::Reply;
+use crate::ring::HashRange;
 
-enum Value {
+pub(crate) enum Value {
     String(Vec<u8>),
     List(VecDeque<Vec<u8>>),
 }
 
+pub(crate) type IndexedKey = (u64, Arc<[u8]>);
+pub(crate) type ValueCell = Arc<Mutex<Value>>;
+
 #[derive(Default)]
-pub struct Store {
-    values: HashMap<Vec<u8>, Value>,
+pub(crate) struct Store {
+    // Raw bytes distinguish collisions. The hash prefix supports range-local scans.
+    values: BTreeMap<IndexedKey, ValueCell>,
 }
 
 impl Store {
-    pub fn key_count(&self) -> usize {
+    pub(crate) fn key_count(&self) -> usize {
         self.values.len()
     }
 
-    /// Execute one validated command on the local data. This does not check ownership.
-    pub fn execute_key(&mut self, command: KeyCommand) -> Reply {
-        let KeyCommand { key, operation } = command;
-        match operation {
-            Operation::Get => match self.values.get(&key) {
-                None => Reply::Bulk(None),
-                Some(Value::String(value)) => Reply::Bulk(Some(value.clone())),
-                Some(_) => wrong_type(),
-            },
-            Operation::Set(value) => {
-                self.values.insert(key, Value::String(value));
-                Reply::Simple(b"OK".to_vec())
-            }
-            Operation::Push { end, values } => {
-                let value = self
-                    .values
-                    .entry(key)
-                    .or_insert_with(|| Value::List(VecDeque::new()));
-                let Value::List(items) = value else {
-                    return wrong_type();
-                };
-                for bytes in values {
-                    match end {
-                        End::Left => items.push_front(bytes),
-                        End::Right => items.push_back(bytes),
-                    }
-                }
-                Reply::Integer(items.len() as i64)
-            }
-            Operation::ListLength => match self.values.get(&key) {
-                None => Reply::Integer(0),
-                Some(Value::List(items)) => Reply::Integer(items.len() as i64),
-                Some(_) => wrong_type(),
-            },
-            Operation::ListRange { start, stop } => match self.values.get(&key) {
-                None => Reply::Array(Some(Vec::new())),
-                Some(Value::List(items)) => list_range(items, start, stop),
-                Some(_) => wrong_type(),
-            },
+    pub(crate) fn get(&self, key: &IndexedKey) -> Option<ValueCell> {
+        self.values.get(key).cloned()
+    }
+
+    /// Stage only a new entry; do not silently replace a value on duplicate input.
+    pub(crate) fn insert(&mut self, key: IndexedKey, value: Value) -> bool {
+        if let Entry::Vacant(slot) = self.values.entry(key) {
+            slot.insert(Arc::new(Mutex::new(value)));
+            true
+        } else {
+            false
         }
     }
 
-    /// Count occurrences of keys present in this store. Only pass keys the
-    /// caller has checked; a router can split a multi-key EXISTS across owners.
-    pub fn exists(&self, keys: &[Vec<u8>]) -> Reply {
-        let count = keys
-            .iter()
-            .filter(|key| self.values.contains_key(*key))
-            .count();
-        Reply::Integer(count as i64)
+    pub(crate) fn next_in(
+        &self,
+        range: HashRange,
+        after: Option<&IndexedKey>,
+    ) -> Option<(IndexedKey, ValueCell)> {
+        for (lo, hi) in range.segments() {
+            if after.is_some_and(|key| key.0 > hi) {
+                continue;
+            }
+            let first = match after {
+                Some(key) if key.0 >= lo => Excluded(key.clone()),
+                _ => Included((lo, Arc::from([]))),
+            };
+            let end = hi
+                .checked_add(1)
+                .map_or(Unbounded, |pos| Excluded((pos, Arc::from([]))));
+            if let Some((key, value)) = self.values.range((first, end)).next() {
+                return Some((key.clone(), value.clone()));
+            }
+        }
+        None
     }
+
+    pub(crate) fn remove(&mut self, key: &IndexedKey) -> Option<ValueCell> {
+        self.values.remove(key)
+    }
+}
+
+impl Value {
+    /// A first write can create its value immediately at admission: all request
+    /// bytes are already available and at most one request's items are moved.
+    pub(crate) fn on_absent(operation: Operation) -> (Option<Self>, Reply) {
+        match operation {
+            Operation::Set(value) => (Some(Self::String(value)), ok()),
+            Operation::Push { end, values } => {
+                let mut items = VecDeque::new();
+                let reply = push(&mut items, end, values);
+                (Some(Self::List(items)), reply)
+            }
+            Operation::Get => (None, Reply::Bulk(None)),
+            Operation::ListLength => (None, Reply::Integer(0)),
+            Operation::ListRange { .. } => (None, Reply::Array(Some(Vec::new()))),
+        }
+    }
+
+    pub(crate) fn execute(&mut self, operation: Operation) -> Reply {
+        match (self, operation) {
+            (slot, Operation::Set(value)) => {
+                *slot = Self::String(value);
+                ok()
+            }
+            (Self::String(value), Operation::Get) => Reply::Bulk(Some(value.clone())),
+            (Self::List(items), Operation::Push { end, values }) => push(items, end, values),
+            (Self::List(items), Operation::ListLength) => Reply::Integer(items.len() as i64),
+            (Self::List(items), Operation::ListRange { start, stop }) => {
+                list_range(items, start, stop)
+            }
+            _ => wrong_type(),
+        }
+    }
+}
+
+fn ok() -> Reply {
+    Reply::Simple(b"OK".to_vec())
+}
+
+fn push(items: &mut VecDeque<Vec<u8>>, end: End, values: Vec<Vec<u8>>) -> Reply {
+    for bytes in values {
+        match end {
+            End::Left => items.push_front(bytes),
+            End::Right => items.push_back(bytes),
+        }
+    }
+    Reply::Integer(items.len() as i64)
 }
 
 fn wrong_type() -> Reply {

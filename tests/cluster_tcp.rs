@@ -18,6 +18,9 @@ use tokio::time::timeout;
 
 const WAIT: Duration = Duration::from_secs(5);
 
+#[path = "cluster_tcp/handoff.rs"]
+mod handoff;
+
 struct Process(Child);
 
 impl Process {
