@@ -10,6 +10,9 @@ use crate::resp::{MAX_ARGUMENTS, Request};
 use crate::ring::{Member, Ring};
 use crate::wire::{invalid, parse_field, text};
 
+mod routing;
+pub use routing::Routing;
+
 pub const INITIAL_EPOCH: u64 = 1;
 const MAX_MEMBERS: usize = (MAX_ARGUMENTS - 1) / 3;
 const MAX_TOTAL_VNODES: u64 = 1_000_000;
@@ -39,16 +42,7 @@ impl View {
         for endpoint in &endpoints {
             check_id(&endpoint.member.id)?;
             let addr = endpoint.addr;
-            let ip = addr.ip().to_canonical();
-            if addr.port() == 0
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || matches!(ip, IpAddr::V4(ip) if ip.is_broadcast())
-            {
-                return Err(invalid(format!(
-                    "invalid advertised storage address {addr}"
-                )));
-            }
+            check_addr(addr)?;
             if !addrs.insert(addr) {
                 return Err(invalid(format!(
                     "duplicate advertised storage address {addr}"
@@ -125,6 +119,20 @@ impl View {
             .collect::<io::Result<Vec<_>>>()?;
         Self::new(parse_field(epoch)?, endpoints)
     }
+}
+
+pub(crate) fn check_addr(addr: SocketAddr) -> io::Result<()> {
+    let ip = addr.ip().to_canonical();
+    if addr.port() == 0
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || matches!(ip, IpAddr::V4(ip) if ip.is_broadcast())
+    {
+        return Err(invalid(format!(
+            "invalid advertised storage address {addr}"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn check_id(id: &str) -> io::Result<()> {

@@ -6,7 +6,7 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 
-use crate::cluster::View;
+use crate::cluster::Routing;
 use crate::command::{self, Command, CommandError};
 use crate::coordinator;
 use crate::node::{self, DataError, DataReply};
@@ -14,7 +14,7 @@ use crate::resp::{self, ReadError, Reply, Request};
 
 struct Router {
     coordinator: SocketAddr,
-    view: RwLock<Arc<View>>,
+    view: RwLock<Arc<Routing>>,
 }
 
 pub async fn run(listen: SocketAddr, coordinator: SocketAddr) -> io::Result<()> {
@@ -86,12 +86,12 @@ impl Router {
         }
     }
 
-    async fn refresh(&self) -> io::Result<Arc<View>> {
+    async fn refresh(&self) -> io::Result<Arc<Routing>> {
         // Slow refreshes must neither hold up other clients nor overwrite a
         // snapshot installed by a concurrent, newer refresh.
         let fetched = coordinator::fetch_view(self.coordinator).await?;
         let mut current = self.view.write().await;
-        if fetched.epoch() > current.epoch() {
+        if fetched.version() > current.version() {
             *current = Arc::new(fetched);
         }
         Ok(current.clone())
@@ -100,9 +100,8 @@ impl Router {
     async fn route(&self, request: &[Vec<u8>]) -> io::Result<Vec<u8>> {
         let key = &request[1]; // dispatch supplies only validated single-key requests
         let mut view = self.view.read().await.clone();
-        let mut refreshed = false;
         loop {
-            let epoch = view.epoch();
+            let (epoch, _) = view.version();
             let addr = destination(&view, key)?;
             let reason = match node::request(addr, epoch, request).await {
                 Ok(DataReply::Redis(reply)) => return Ok(reply),
@@ -114,7 +113,6 @@ impl Router {
                         "ERR storage {addr} fenced for epoch {pending}; refreshing from {}: {error}",
                         self.coordinator
                     )))?;
-                    refreshed = false;
                     continue;
                 }
                 Ok(DataReply::NotServing { epoch }) => {
@@ -127,34 +125,30 @@ impl Router {
                     )));
                 }
             };
-            if refreshed {
-                return Err(io::Error::other(format!(
-                    "ERR storage {addr} at refreshed routing epoch {epoch}: {reason}"
-                )));
-            }
             view = self.refresh().await.map_err(|error| io::Error::other(format!(
                 "ERR storage {addr} at routing epoch {epoch}: {reason}; refreshing from {}: {error}",
                 self.coordinator
             )))?;
             if destination(&view, key)? == addr {
-                // Static views have no temporary fences. An unchanged route
-                // after refresh indicates an inconsistency or unavailable node.
+                // Only a typed fence refusal permits waiting without a new route.
                 return Err(io::Error::other(format!(
                     "ERR storage {addr} at routing epoch {epoch}: {reason}; route unchanged after refresh (epoch {})",
-                    view.epoch()
+                    view.version().0
                 )));
             }
-            refreshed = true;
         }
     }
 }
 
-fn destination(view: &View, key: &[u8]) -> io::Result<SocketAddr> {
-    view.ring()
-        .owner(key)
-        .and_then(|id| view.endpoint(id))
+fn destination(view: &Routing, key: &[u8]) -> io::Result<SocketAddr> {
+    view.destination(key)
         .map(|endpoint| endpoint.addr)
-        .ok_or_else(|| io::Error::other(format!("ERR no storage owner at epoch {}", view.epoch())))
+        .ok_or_else(|| {
+            io::Error::other(format!(
+                "ERR no storage owner at epoch {}",
+                view.version().0
+            ))
+        })
 }
 
 fn local_reply(request: &mut [Vec<u8>]) -> Option<Reply> {

@@ -1,22 +1,25 @@
 //! Storage RPCs and the local authorization boundary.
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::{io, net::SocketAddr};
+use std::{
+    collections::BTreeMap,
+    io,
+    net::SocketAddr,
+    num::NonZeroU32,
+    sync::{Arc, Mutex, MutexGuard},
+};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
 
 use crate::cluster::{Endpoint, INITIAL_EPOCH, View, check_id};
 use crate::command::{self, Command, Operation};
 use crate::resp::Reply;
-use crate::ring::hash_key;
+use crate::ring::{Member, hash_key};
 use crate::store::{IndexedKey, Store, Value, ValueCell};
 use crate::wire::{self, Connection, NODE_READY, invalid, parse_field};
 
 pub mod handoff;
-use handoff::{LocalMove, Phase};
+use handoff::{LocalChange, Phase};
 
 /// A refusal guarantees no data was accessed, unlike a transport error.
 #[derive(Debug, PartialEq, Eq)]
@@ -122,7 +125,23 @@ pub(crate) async fn bootstrap(endpoint: &Endpoint, view: &View) -> io::Result<()
     Ok(())
 }
 
-pub(crate) async fn count(endpoint: &Endpoint, epoch: u64) -> io::Result<u64> {
+pub(crate) async fn discover(addr: SocketAddr) -> io::Result<Endpoint> {
+    let mut conn = wire::connect(addr, NODE_READY).await?;
+    wire::write_fields(&mut conn, &[b"DISCOVER"]).await?;
+    let fields = wire::read_result(&mut conn).await?;
+    let [id, vnodes] = fields.as_slice() else {
+        return Err(invalid("unexpected node discovery reply fields"));
+    };
+    Ok(Endpoint {
+        member: Member {
+            id: wire::text(id)?.to_owned(),
+            vnodes: parse_field(vnodes)?,
+        },
+        addr,
+    })
+}
+
+pub(crate) async fn count(endpoint: &Endpoint) -> io::Result<(u64, u64)> {
     let mut conn = wire::connect(endpoint.addr, NODE_READY).await?;
     wire::write_frame(
         &mut conn,
@@ -133,19 +152,12 @@ pub(crate) async fn count(endpoint: &Endpoint, epoch: u64) -> io::Result<u64> {
     let [node_epoch, count] = fields.as_slice() else {
         return Err(invalid("unexpected key count reply fields"));
     };
-    let node_epoch: u64 = parse_field(node_epoch)?;
-    if node_epoch != epoch {
-        return Err(invalid(format!(
-            "node reported epoch {node_epoch}, expected {epoch}"
-        )));
-    }
-    parse_field(count)
+    Ok((parse_field(node_epoch)?, parse_field(count)?))
 }
 
 struct Node {
     id: String,
     state: Mutex<State>,
-    drained: Notify,
 }
 
 #[derive(Default)]
@@ -154,7 +166,7 @@ struct State {
     store: Store,
     // Only in-flight operations, ordered by hash for an interval-local drain.
     active: BTreeMap<u64, usize>,
-    moving: Option<LocalMove>,
+    change: Option<LocalChange>,
 }
 
 #[derive(Debug)]
@@ -191,11 +203,14 @@ impl Drop for Admitted<'_> {
         if *count == 0 {
             state.active.remove(&self.hash);
         }
-        if state.moving.as_ref().is_some_and(|moving| {
-            moving.phase == Phase::Fencing && moving.handoff.range.contains(self.hash)
-        }) {
-            // One fence waiter. notify_one stores a permit if it hasn't waited yet.
-            self.node.drained.notify_one();
+        if let Some(moving) = state
+            .change
+            .as_ref()
+            .and_then(|change| change.at(self.hash))
+            && moving.phase == Phase::Fencing
+        {
+            // One waiter per range; notify_one retains a permit if it hasn't waited yet.
+            moving.drained.notify_one();
         }
     }
 }
@@ -214,7 +229,7 @@ impl State {
                     "refusing to replace a node's installed view with bootstrap",
                 ));
             }
-        } else if self.moving.is_some() {
+        } else if self.change.is_some() {
             return Err(invalid("refusing bootstrap during a handoff"));
         } else {
             self.installed = Some(view);
@@ -227,9 +242,7 @@ impl State {
     }
 
     fn check_grant(&self, id: &str, hash: u64) -> Result<(), Refusal> {
-        if let Some(moving) = &self.moving
-            && moving.handoff.range.contains(hash)
-        {
+        if let Some(moving) = self.change.as_ref().and_then(|change| change.at(hash)) {
             match moving.phase {
                 Phase::Fencing
                 | Phase::Drained
@@ -260,7 +273,6 @@ impl Node {
         Self {
             id,
             state: Mutex::default(),
-            drained: Notify::new(),
         }
     }
 
@@ -316,17 +328,17 @@ impl Node {
     }
 }
 
-pub async fn run(listener: TcpListener, id: String) -> io::Result<()> {
+pub async fn run(listener: TcpListener, id: String, join_vnodes: NonZeroU32) -> io::Result<()> {
     check_id(&id)?;
     println!("storage-node listening {}", listener.local_addr()?);
     let node = Arc::new(Node::new(id));
     wire::serve(listener, "storage-node", NODE_READY, move |conn| {
-        handle(conn, node.clone())
+        handle(conn, node.clone(), join_vnodes)
     })
     .await
 }
 
-async fn handle(mut conn: Connection, node: Arc<Node>) -> io::Result<()> {
+async fn handle(mut conn: Connection, node: Arc<Node>, join_vnodes: NonZeroU32) -> io::Result<()> {
     let header = wire::read_frame(&mut conn).await?;
     match header.as_slice() {
         [tag, target] if tag == b"BOOTSTRAP" => {
@@ -336,6 +348,25 @@ async fn handle(mut conn: Connection, node: Arc<Node>) -> io::Result<()> {
                 check_target(target, &node.id)
                     .and_then(|()| node.lock().install_initial(view?, &node.id))
                     .map(|()| vec![])
+            };
+            wire::write_result(&mut conn, result).await
+        }
+        [tag] if tag == b"DISCOVER" => {
+            let result = {
+                let state = node.lock();
+                if state.installed.is_some()
+                    || state.change.is_some()
+                    || state.store.key_count() != 0
+                {
+                    Err(invalid(
+                        "join requires an empty storage node without grants",
+                    ))
+                } else {
+                    Ok(vec![
+                        node.id.as_bytes().to_vec(),
+                        join_vnodes.to_string().into_bytes(),
+                    ])
+                }
             };
             wire::write_result(&mut conn, result).await
         }

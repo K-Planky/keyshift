@@ -1,46 +1,205 @@
-//! Bootstrap and publish the initial ring, and collect per-node key counts.
+//! Bootstrap, serialize live joins, and publish independent routing snapshots.
 
-use std::{io, net::SocketAddr, sync::Arc};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, time::timeout};
 
-use crate::cluster::{INITIAL_EPOCH, View};
-use crate::node;
+use crate::cluster::{INITIAL_EPOCH, Routing, View, check_addr};
+use crate::node::{self, handoff};
+use crate::ring::HashRange;
 use crate::wire::{self, COORDINATOR_READY, Connection, invalid, parse_field};
 
-#[derive(Debug)]
-pub struct Status {
-    pub view: View,
-    /// Same order as `view.endpoints()`. Each count is a separate local sample.
-    pub key_counts: Vec<u64>,
+mod status;
+pub use status::{ChangeStatus, Status, status};
+
+pub async fn fetch_view(addr: SocketAddr) -> io::Result<Routing> {
+    let mut conn = query(addr, &[b"VIEW"]).await?;
+    Routing::receive(&mut conn).await
 }
 
-pub async fn fetch_view(addr: SocketAddr) -> io::Result<View> {
-    let mut conn = query(addr, b"VIEW").await?;
-    View::from_fields(wire::read_frame(&mut conn).await?)
+pub async fn add_node(coordinator: SocketAddr, addr: SocketAddr) -> io::Result<u64> {
+    let mut conn = query(coordinator, &[b"ADD", addr.to_string().as_bytes()]).await?;
+    let fields = wire::read_result(&mut conn).await?;
+    let [epoch] = fields.as_slice() else {
+        return Err(invalid("unexpected add-node reply fields"));
+    };
+    parse_field(epoch)
 }
 
-pub async fn status(addr: SocketAddr) -> io::Result<Status> {
-    let mut conn = query(addr, b"STATUS").await?;
-    let view = View::from_fields(wire::read_frame(&mut conn).await?)?;
-    let counts = wire::read_frame(&mut conn).await?;
-    if counts.len() != view.endpoints().len() {
-        return Err(invalid("status must contain one count per member"));
-    }
-    let key_counts = counts
-        .iter()
-        .map(|count| parse_field(count))
-        .collect::<io::Result<_>>()?;
-    Ok(Status { view, key_counts })
-}
-
-async fn query(addr: SocketAddr, kind: &[u8]) -> io::Result<Connection> {
+async fn query(addr: SocketAddr, fields: &[&[u8]]) -> io::Result<Connection> {
     let mut conn = wire::connect(addr, COORDINATOR_READY).await?;
-    wire::write_frame(&mut conn, vec![kind.to_vec()]).await?;
-    if !wire::read_result(&mut conn).await?.is_empty() {
-        return Err(invalid("unexpected coordinator reply fields"));
-    }
+    wire::write_fields(&mut conn, fields).await?;
     Ok(conn)
+}
+
+struct Coordinator {
+    state: Mutex<State>,
+    // A separate permit serializes even preflight, without holding the
+    // routing/status state while waiting for a node or an operator socket.
+    membership: tokio::sync::Mutex<()>,
+}
+
+struct State {
+    committed: Arc<View>,
+    change: Option<Change>,
+}
+
+struct Change {
+    target: Arc<View>,
+    status: ChangeStatus,
+    published: Option<HashRange>,
+}
+
+impl State {
+    fn routing(&self) -> Routing {
+        if let Some(change) = &self.change
+            && let Some(arc) = change.published
+        {
+            return Routing::with_prefix(
+                self.committed.clone(),
+                change.target.clone(),
+                change.status.ready,
+                arc,
+            );
+        }
+        Routing::committed(self.committed.clone())
+    }
+}
+
+impl Coordinator {
+    async fn add(&self, addr: SocketAddr) -> io::Result<u64> {
+        let _permit = self
+            .membership
+            .try_lock()
+            .map_err(|_| invalid("membership change busy"))?;
+        let base = {
+            let state = self.state.lock().unwrap();
+            if state.change.is_some() {
+                return Err(invalid(
+                    "membership blocked by an incomplete change; see status",
+                ));
+            }
+            state.committed.clone()
+        };
+        // Preflight has no side effects. Invalid requests leave the cluster idle.
+        check_addr(addr)?;
+        if base
+            .endpoints()
+            .iter()
+            .any(|endpoint| endpoint.addr == addr)
+        {
+            return Err(invalid("address is already a cluster member"));
+        }
+        // A wrong-role listener may never send a readiness marker (e.g. a
+        // router waiting for RESP). Only read-only preflight has this deadline.
+        let joiner = timeout(Duration::from_secs(1), node::discover(addr))
+            .await
+            .unwrap_or_else(|_| {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "discovery deadline elapsed",
+                ))
+            })
+            .map_err(|error| io::Error::other(format!("discover joiner at {addr}: {error}")))?;
+        let epoch = base
+            .epoch()
+            .checked_add(1)
+            .ok_or_else(|| invalid("epoch exhausted"))?;
+        let (target, moves) = tokio::task::spawn_blocking({
+            let base = base.clone();
+            let joiner = joiner.clone();
+            move || {
+                let mut endpoints = base.endpoints().to_vec();
+                endpoints.push(joiner);
+                let target = Arc::new(View::new(epoch, endpoints)?);
+                let moves = handoff::plan(&base, &target)?;
+                Ok::<_, io::Error>((target, moves))
+            }
+        })
+        .await
+        .map_err(io::Error::other)??;
+
+        self.state.lock().unwrap().change = Some(Change {
+            target: target.clone(),
+            status: ChangeStatus {
+                committed_epoch: base.epoch(),
+                joiner: addr,
+                phase: "begin".into(),
+                ready: 0,
+                cleaned: 0,
+                total: moves.len(),
+                failure: None,
+            },
+            published: None,
+        });
+        // The handler owns the operation through completion even if the CLI
+        // disconnects. Never unwind grants on a transport error.
+        let result = async {
+            for endpoint in std::iter::once(&joiner).chain(base.endpoints()) {
+                handoff::begin(endpoint, &base, &target).await?;
+            }
+            for moving in moves {
+                self.phase("fence");
+                moving.fence().await?;
+                self.phase("stage");
+                moving.stage().await?;
+                self.phase("activate");
+                moving.activate().await?;
+                self.update_change(|change| {
+                    let range = moving.range();
+                    change.published = Some(HashRange {
+                        start_exclusive: change
+                            .published
+                            .map_or(range.start_exclusive, |prefix| prefix.start_exclusive),
+                        end_inclusive: range.end_inclusive,
+                    });
+                    change.status.ready += 1;
+                    change.status.phase = "cleanup".into();
+                });
+                moving.cleanup().await?;
+                self.update_change(|change| change.status.cleaned += 1);
+            }
+            self.phase("finalize");
+            for endpoint in target.endpoints() {
+                handoff::finalize(endpoint, epoch).await?;
+            }
+            Ok::<(), io::Error>(())
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                let mut state = self.state.lock().unwrap();
+                state.committed = target;
+                state.change = None;
+                Ok(epoch)
+            }
+            Err(error) => {
+                self.update_change(|change| change.status.failure = Some(error.to_string()));
+                eprintln!("coordinator: add-node {addr} incomplete: {error}");
+                Err(error)
+            }
+        }
+    }
+
+    fn update_change(&self, update: impl FnOnce(&mut Change)) {
+        update(
+            self.state
+                .lock()
+                .unwrap()
+                .change
+                .as_mut()
+                .expect("membership permit owns change"),
+        );
+    }
+
+    fn phase(&self, phase: &str) {
+        self.update_change(|change| change.status.phase = phase.to_owned());
+    }
 }
 
 pub async fn run(listener: TcpListener, view: View) -> io::Result<()> {
@@ -61,9 +220,15 @@ pub async fn run(listener: TcpListener, view: View) -> io::Result<()> {
         }
     }
     println!("coordinator listening {}", listener.local_addr()?);
-    let view = Arc::new(view);
+    let coordinator = Arc::new(Coordinator {
+        state: Mutex::new(State {
+            committed: Arc::new(view),
+            change: None,
+        }),
+        membership: tokio::sync::Mutex::new(()),
+    });
     wire::serve(listener, "coordinator", COORDINATOR_READY, move |conn| {
-        handle(conn, view.clone())
+        handle(conn, coordinator.clone())
     })
     .await
 }
@@ -82,32 +247,23 @@ async fn bootstrap_nodes(view: &View) -> io::Result<()> {
     Ok(())
 }
 
-async fn handle(mut conn: Connection, view: Arc<View>) -> io::Result<()> {
+async fn handle(mut conn: Connection, coordinator: Arc<Coordinator>) -> io::Result<()> {
     let header = wire::read_frame(&mut conn).await?;
     match header.as_slice() {
         [kind] if kind == b"VIEW" => {
-            wire::write_result(&mut conn, Ok(vec![])).await?;
-            wire::write_frame(&mut conn, view.fields()).await
+            let view = coordinator.state.lock().unwrap().routing();
+            view.send(&mut conn).await
         }
-        [kind] if kind == b"STATUS" => {
-            let mut counts = Vec::with_capacity(view.endpoints().len());
-            for endpoint in view.endpoints() {
-                match node::count(endpoint, view.epoch()).await {
-                    Ok(count) => counts.push(count.to_string().into_bytes()),
-                    Err(error) => {
-                        let error = io::Error::other(format!(
-                            "count at epoch {} on {} at {}: {error}",
-                            view.epoch(),
-                            endpoint.member.id,
-                            endpoint.addr,
-                        ));
-                        return wire::write_result(&mut conn, Err(error)).await;
-                    }
-                }
-            }
-            wire::write_result(&mut conn, Ok(vec![])).await?;
-            wire::write_frame(&mut conn, view.fields()).await?;
-            wire::write_frame(&mut conn, counts).await
+        [kind] if kind == b"STATUS" => coordinator.send_status(&mut conn).await,
+        [kind, addr] if kind == b"ADD" => {
+            let result = match parse_field(addr) {
+                Ok(addr) => coordinator
+                    .add(addr)
+                    .await
+                    .map(|epoch| vec![epoch.to_string().into_bytes()]),
+                Err(error) => Err(error),
+            };
+            wire::write_result(&mut conn, result).await
         }
         _ => {
             wire::write_result(

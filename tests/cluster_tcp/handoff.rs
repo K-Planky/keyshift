@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use keyshift::node::handoff::Handoff;
+use keyshift::node::handoff;
 use tokio::sync::Notify;
 
 use super::*;
@@ -150,15 +150,11 @@ async fn check_handoff() {
     })
     .await
     .unwrap();
-    let before = coordinator::fetch_view(c).await.unwrap();
+    let routing = coordinator::fetch_view(c).await.unwrap();
+    let before = routing.base();
     let after = View::new(2, vec![endpoint("alpha", proxied), endpoint("beta", b)]).unwrap();
-    let changes = before.ring().changes_to(after.ring());
-    assert_eq!(
-        changes.len(),
-        1,
-        "the test publisher switches the entire view"
-    );
-    let handoff = Handoff::between(&before, &after, changes[0].range).unwrap();
+    let [handoff] = <[_; 1]>::try_from(handoff::plan(before, &after).unwrap())
+        .expect("the test publisher switches the entire view");
     let moving: Vec<_> = (0..1000u32)
         .map(u32::to_be_bytes)
         .filter(|key| after.ring().owner(key) == Some("beta"))
@@ -198,7 +194,9 @@ async fn check_handoff() {
     exchange(&mut other, &[b"SET", string, b"\0\xff\r\n"], b"+OK\r\n").await;
     exchange(&mut other, &[b"RPUSH", list, b"seed", b""], b":2\r\n").await;
     assert!(handoff.fence().await.is_err());
-    handoff.prepare(&before, &after).await.unwrap();
+    for endpoint in after.endpoints() {
+        handoff::begin(endpoint, before, &after).await.unwrap();
+    }
     assert!(
         handoff
             .stage()
@@ -275,7 +273,11 @@ async fn check_handoff() {
     exchange(&mut other, &[b"GET", fixed], b"$10\r\nstill here\r\n").await;
     handoff.activate().await.unwrap();
     assert!(handoff.stage().await.is_err());
-    assert!(handoff.prepare(&before, &after).await.is_err());
+    assert!(
+        handoff::begin(after.endpoint("beta").unwrap(), before, &after)
+            .await
+            .is_err()
+    );
     assert_eq!(data(a, 1, &[b"RPUSH", list, b"wrong owner"]).await, fenced);
     assert_eq!(
         data(b, 2, &[b"GET", string]).await,

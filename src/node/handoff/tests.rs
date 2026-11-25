@@ -27,7 +27,7 @@ async fn fence_waits_for_admitted_writes_in_its_range_only() {
     let before = View::new(1, vec![a.clone()]).unwrap();
     let after = View::new(2, vec![a, b]).unwrap();
     let range = before.ring().changes_to(after.ring())[0].range;
-    let handoff = Handoff::between(&before, &after, range).unwrap();
+    let handoff = plan(&before, &after).unwrap().remove(0);
     let key_for = |moves| -> Vec<u8> {
         (0..1000u32)
             .map(|n| n.to_be_bytes().to_vec())
@@ -70,7 +70,8 @@ async fn fence_waits_for_admitted_writes_in_its_range_only() {
     let write = admit(&moving, b"admitted");
     let canceled = admit(&moving, b"never");
     let unrelated = admit(&fixed, b"unrelated");
-    donor.prepare(handoff.clone(), &before).unwrap();
+    donor.begin(&before, after).unwrap();
+    assert!(donor.finalize(2).is_err());
     let fence = donor.fence(&handoff);
     tokio::pin!(fence);
     tokio::select! {
@@ -119,7 +120,7 @@ async fn truncated_image_leaves_staged_bytes_inaccessible() {
         let before = View::new(1, vec![a.clone()]).unwrap();
         let after = View::new(2, vec![a, endpoint("beta", 7002)]).unwrap();
         let range = before.ring().changes_to(after.ring())[0].range;
-        let handoff = Handoff::between(&before, &after, range).unwrap();
+        let handoff = plan(&before, &after).unwrap().remove(0);
         let keys: Vec<_> = (0..1000u32)
             .map(u32::to_be_bytes)
             .filter(|key| range.contains(hash_key(key)))
@@ -129,7 +130,7 @@ async fn truncated_image_leaves_staged_bytes_inaccessible() {
             panic!("expected two moving keys")
         };
         let receiver = Node::new("beta".into());
-        receiver.prepare(handoff.clone(), &before).unwrap();
+        receiver.begin(&before, after).unwrap();
 
         let serve = async {
             let (stream, _) = source.accept().await.unwrap();
@@ -162,6 +163,7 @@ async fn truncated_image_leaves_staged_bytes_inaccessible() {
                 .contains("missing internal frame")
         );
         assert_eq!(receiver.lock().store.key_count(), 1);
+        assert!(receiver.finalize(2).is_err());
         assert!(
             receiver
                 .advance(&handoff, Phase::Staged, Phase::Active)

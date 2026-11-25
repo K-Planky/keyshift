@@ -20,6 +20,8 @@ const WAIT: Duration = Duration::from_secs(5);
 
 #[path = "cluster_tcp/handoff.rs"]
 mod handoff;
+#[path = "cluster_tcp/join.rs"]
+mod join;
 
 struct Process(Child);
 
@@ -123,13 +125,17 @@ async fn check_processes() {
     }
 
     let (_coord, c) = start_coordinator(a, b);
-    let view = coordinator::fetch_view(c).await.unwrap();
+    let routing = coordinator::fetch_view(c).await.unwrap();
+    let view = routing.base();
     assert_eq!(view.epoch(), 1);
     assert_eq!(view.endpoint("alpha").unwrap().addr, a);
     assert_eq!(view.endpoint("beta").unwrap().addr, b);
-    assert_eq!(coordinator::status(c).await.unwrap().key_counts, [0, 0]);
-    let string = owned_key(&view, "alpha");
-    let list = owned_key(&view, "beta");
+    assert_eq!(
+        coordinator::status(c).await.unwrap().key_counts,
+        [Some(0), Some(0)]
+    );
+    let string = owned_key(view, "alpha");
+    let list = owned_key(view, "beta");
     let refuse = DataReply::NotServing { epoch: 1 };
 
     assert_eq!(data(b, 1, &[b"SET", &string, b"wrong"]).await, refuse);
@@ -153,7 +159,10 @@ async fn check_processes() {
 
     assert_eq!(data(a, 0, &[b"RPUSH", &list, b"x"]).await, refuse);
     assert_eq!(data(a, 1, &[b"LRANGE", &list, b"0", b"-1"]).await, refuse);
-    assert_eq!(coordinator::status(c).await.unwrap().key_counts, [1, 0]);
+    assert_eq!(
+        coordinator::status(c).await.unwrap().key_counts,
+        [Some(1), Some(0)]
+    );
     assert_eq!(data(b, 1, &[b"RPUSH", &list, b"x"]).await, redis(b":1\r\n"));
     assert_eq!(
         data(b, 1, &[b"LRANGE", &list, b"0", b"-1"]).await,
@@ -198,7 +207,7 @@ async fn check_processes() {
     drop(beta);
     let mut ctl = Process::spawn(env!("CARGO_BIN_EXE_cluster-ctl"), &cli);
     assert_eq!(ctl.finish(), (false, String::new()));
-    assert_eq!(coordinator::fetch_view(c).await.unwrap().epoch(), 1);
+    assert_eq!(coordinator::fetch_view(c).await.unwrap().version(), (1, 0));
 }
 
 #[tokio::test]
@@ -339,9 +348,9 @@ async fn two_router_processes_share_data_across_owners_and_speak_resp2() {
         let (_alpha, a) = start_node("alpha");
         let (_beta, b) = start_node("beta");
         let (_coord, c) = start_coordinator(a, b);
-        let view = coordinator::fetch_view(c).await.unwrap();
-        let string = &owned_key(&view, "alpha");
-        let list = &owned_key(&view, "beta");
+        let routing = coordinator::fetch_view(c).await.unwrap();
+        let string = &owned_key(routing.base(), "alpha");
+        let list = &owned_key(routing.base(), "beta");
         let (_r1, r1) = start_router(c);
         let (_r2, r2) = start_router(c);
         let mut left = TcpStream::connect(r1).await.unwrap();
@@ -409,7 +418,10 @@ async fn two_router_processes_share_data_across_owners_and_speak_resp2() {
             b"-ERR wrong number of arguments for 'set' command\r\n",
         )
         .await;
-        assert_eq!(coordinator::status(c).await.unwrap().key_counts, [1, 1]);
+        assert_eq!(
+            coordinator::status(c).await.unwrap().key_counts,
+            [Some(1), Some(1)]
+        );
 
         right.write_all(b"*1\r\n+PING\r\n").await.unwrap();
         let mut reply = Vec::new();
@@ -454,11 +466,12 @@ async fn router_refreshes_after_a_real_ownership_refusal_and_pushes_once() {
         let (_alpha, a) = start_node("alpha");
         let (_beta, b) = start_node("beta");
         let (_coord, c) = start_coordinator(a, b);
-        let view = coordinator::fetch_view(c).await.unwrap();
-        let list = &owned_key(&view, "beta");
+        let routing = coordinator::fetch_view(c).await.unwrap();
+        let list = &owned_key(routing.base(), "beta");
         let fake = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let fake_addr = fake.local_addr().unwrap();
         let snapshots = tokio::spawn(async move {
+            let view = routing.base();
             respond_view(&fake, 1, &view.endpoints()[..1]).await;
             respond_view(&fake, 2, view.endpoints()).await;
         });
@@ -478,7 +491,10 @@ async fn router_refreshes_after_a_real_ownership_refusal_and_pushes_once() {
             )
             .await;
         }
-        assert_eq!(coordinator::status(c).await.unwrap().key_counts, [0, 1]);
+        assert_eq!(
+            coordinator::status(c).await.unwrap().key_counts,
+            [Some(0), Some(1)]
+        );
     })
     .await
     .unwrap();

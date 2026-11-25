@@ -1,25 +1,66 @@
 use std::{env, error::Error, net::SocketAddr};
 
-const USAGE: &str = "usage: cluster-ctl --coordinator <ip:port> status";
+use keyshift::coordinator;
+
+const USAGE: &str = "usage: cluster-ctl --coordinator <ip:port> {status | add-node <ip:port>}";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
-    let [flag, addr, subcommand] = args.as_slice() else {
+    let [flag, addr, command @ ..] = args.as_slice() else {
         return Err(USAGE.into());
     };
-    if flag != "--coordinator" || subcommand != "status" {
+    if flag != "--coordinator" {
         return Err(USAGE.into());
     }
     let addr: SocketAddr = addr
         .parse()
         .map_err(|_| "--coordinator requires an IP:port")?;
-    let status = keyshift::coordinator::status(addr)
+    match command {
+        [cmd] if cmd == "status" => print_status(addr).await,
+        [cmd, node] if cmd == "add-node" => {
+            let node = node
+                .parse()
+                .map_err(|_| "add-node requires an advertised IP:port")?;
+            let epoch = coordinator::add_node(addr, node)
+                .await
+                .map_err(|error| format!("add-node {node} via coordinator {addr}: {error}"))?;
+            println!("added {node} at epoch {epoch}");
+            Ok(())
+        }
+        _ => Err(USAGE.into()),
+    }
+}
+
+async fn print_status(addr: SocketAddr) -> Result<(), Box<dyn Error>> {
+    let status = coordinator::status(addr)
         .await
         .map_err(|error| format!("status via coordinator {addr}: {error}"))?;
-    println!("epoch {}", status.view.epoch());
-    println!("change idle");
+    match status.change {
+        Some(change) => {
+            println!("epoch {}", change.committed_epoch);
+            println!(
+                "change add-node {} target-epoch={} phase={} ready={}/{} cleaned={}/{}",
+                change.joiner,
+                status.view.epoch(),
+                change.phase,
+                change.ready,
+                change.total,
+                change.cleaned,
+                change.total
+            );
+            if let Some(failure) = change.failure {
+                println!("change failed: {failure}");
+            }
+            println!("counts physical (may include staged or retained copies)");
+        }
+        None => {
+            println!("epoch {}", status.view.epoch());
+            println!("change idle");
+        }
+    }
     for (node, count) in status.view.endpoints().iter().zip(status.key_counts) {
+        let count = count.map_or_else(|| "unavailable".into(), |count| count.to_string());
         println!(
             "node {} {} vnodes={} keys={count}",
             node.member.id, node.addr, node.member.vnodes

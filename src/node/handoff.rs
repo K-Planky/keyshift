@@ -1,7 +1,12 @@
-//! Single-range transfer between two nodes. The coordinator must prepare the
-//! same old/new views on both sides and publish routing after activation.
+//! Change-scoped storage grants and the transfer of each fenced range.
 
-use std::{collections::VecDeque, io, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io,
+    sync::Arc,
+};
+
+use tokio::sync::Notify;
 
 use crate::cluster::{Endpoint, View};
 use crate::resp::Request;
@@ -9,7 +14,7 @@ use crate::ring::{HashRange, hash_key};
 use crate::store::Value;
 use crate::wire::{self, Connection, NODE_READY, invalid, parse_field};
 
-use super::{Node, State};
+use super::{Node, State, check_target};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Handoff {
@@ -19,56 +24,88 @@ pub struct Handoff {
     receiver: Endpoint,
 }
 
-impl Handoff {
-    /// Select an exact changed interval from two consecutive views. Neither a
-    /// new router view nor preparation alone changes who serves the interval.
-    pub fn between(before: &View, after: &View, range: HashRange) -> io::Result<Self> {
-        if before.epoch().checked_add(1) != Some(after.epoch()) {
-            return Err(invalid("handoff requires consecutive epochs"));
-        }
-        let change = before
-            .ring()
-            .changes_to(after.ring())
-            .into_iter()
-            .find(|change| change.range == range)
-            .ok_or_else(|| invalid("handoff requires an exact changed interval"))?;
-        let donor = change
-            .before
-            .and_then(|id| before.endpoint(id))
-            .ok_or_else(|| invalid("handoff requires a donor"))?;
-        let receiver = change
-            .after
-            .and_then(|id| after.endpoint(id))
-            .ok_or_else(|| invalid("handoff requires a receiver"))?;
-        if donor.addr == receiver.addr
-            || before
-                .endpoint(&receiver.member.id)
-                .is_some_and(|node| node.addr != receiver.addr)
+/// The exact changed intervals in ascending end-position order. Each node
+/// builds this plan once per change; only its local ranges affect admissions.
+pub fn plan(before: &View, after: &View) -> io::Result<Vec<Handoff>> {
+    if before.epoch().checked_add(1) != Some(after.epoch()) {
+        return Err(invalid("handoff requires consecutive epochs"));
+    }
+    for endpoint in before.endpoints() {
+        if after
+            .endpoint(&endpoint.member.id)
+            .is_some_and(|peer| peer != endpoint)
         {
             return Err(invalid(
-                "handoff requires distinct peers and stable receiver address",
+                "retained nodes must keep their address and vnode count",
             ));
         }
-        Ok(Self {
-            epoch: after.epoch(),
-            range,
-            donor: donor.clone(),
-            receiver: receiver.clone(),
-        })
     }
-
-    pub async fn prepare(&self, before: &View, after: &View) -> io::Result<()> {
-        for endpoint in [&self.receiver, &self.donor] {
-            async {
-                let mut conn = self.connect(endpoint, b"PREPARE").await?;
-                wire::write_frame(&mut conn, before.fields()).await?;
-                wire::write_frame(&mut conn, after.fields()).await?;
-                read_ack(&mut conn).await
+    before
+        .ring()
+        .changes_to(after.ring())
+        .into_iter()
+        .map(|change| {
+            let donor = change
+                .before
+                .and_then(|id| before.endpoint(id))
+                .ok_or_else(|| invalid("handoff requires a donor"))?;
+            let receiver = change
+                .after
+                .and_then(|id| after.endpoint(id))
+                .ok_or_else(|| invalid("handoff requires a receiver"))?;
+            if donor.addr == receiver.addr {
+                return Err(invalid("handoff requires distinct peers"));
             }
-            .await
-            .map_err(|error| self.context(endpoint, "prepare", error))?;
-        }
-        Ok(())
+            Ok(Handoff {
+                epoch: after.epoch(),
+                range: change.range,
+                donor: donor.clone(),
+                receiver: receiver.clone(),
+            })
+        })
+        .collect()
+}
+
+pub async fn begin(endpoint: &Endpoint, before: &View, after: &View) -> io::Result<()> {
+    async {
+        let mut conn = wire::connect(endpoint.addr, NODE_READY).await?;
+        wire::write_fields(&mut conn, &[b"BEGIN", endpoint.member.id.as_bytes()]).await?;
+        wire::write_frame(&mut conn, before.fields()).await?;
+        wire::write_frame(&mut conn, after.fields()).await?;
+        read_ack(&mut conn).await
+    }
+    .await
+    .map_err(|error| change_error(endpoint, after.epoch(), "begin", error))
+}
+
+pub(crate) async fn finalize(endpoint: &Endpoint, epoch: u64) -> io::Result<()> {
+    async {
+        let mut conn = wire::connect(endpoint.addr, NODE_READY).await?;
+        wire::write_fields(
+            &mut conn,
+            &[
+                b"FINALIZE",
+                endpoint.member.id.as_bytes(),
+                epoch.to_string().as_bytes(),
+            ],
+        )
+        .await?;
+        read_ack(&mut conn).await
+    }
+    .await
+    .map_err(|error| change_error(endpoint, epoch, "finalize", error))
+}
+
+fn change_error(endpoint: &Endpoint, epoch: u64, phase: &str, error: io::Error) -> io::Error {
+    io::Error::other(format!(
+        "{phase} epoch {epoch} on {} at {}: {error}",
+        endpoint.member.id, endpoint.addr
+    ))
+}
+
+impl Handoff {
+    pub(crate) fn range(&self) -> HashRange {
+        self.range
     }
 
     pub async fn fence(&self) -> io::Result<()> {
@@ -134,9 +171,60 @@ async fn read_ack(conn: &mut Connection) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) struct LocalChange {
+    pending: View,
+    moves: BTreeMap<u64, LocalMove>,
+    unfinished: usize,
+}
+
+impl LocalChange {
+    fn new(id: &str, before: &View, pending: View) -> io::Result<Self> {
+        if before.endpoint(id).is_none() && pending.endpoint(id).is_none() {
+            return Err(invalid("node is not a change participant"));
+        }
+        let moves = plan(before, &pending)?
+            .into_iter()
+            .filter_map(|handoff| {
+                let phase = if id == handoff.donor.member.id {
+                    Phase::DonorReady
+                } else if id == handoff.receiver.member.id {
+                    Phase::ReceiverReady
+                } else {
+                    return None;
+                };
+                Some((
+                    handoff.range.end_inclusive,
+                    LocalMove {
+                        handoff,
+                        phase,
+                        drained: Arc::new(Notify::new()),
+                    },
+                ))
+            })
+            .collect::<BTreeMap<_, _>>();
+        Ok(Self {
+            pending,
+            unfinished: moves.len(),
+            moves,
+        })
+    }
+
+    pub(super) fn at(&self, hash: u64) -> Option<&LocalMove> {
+        // The next local end (wrapping if needed) may be past a gap, so
+        // also check the start before using its grant.
+        self.moves
+            .range(hash..)
+            .next()
+            .or_else(|| self.moves.first_key_value())
+            .map(|(_, moving)| moving)
+            .filter(|moving| moving.handoff.range.contains(hash))
+    }
+}
+
 pub(super) struct LocalMove {
     pub(super) handoff: Handoff,
     pub(super) phase: Phase,
+    pub(super) drained: Arc<Notify>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,8 +245,9 @@ pub(super) enum Phase {
 impl State {
     fn moving_in(&mut self, handoff: &Handoff, expected: Phase) -> io::Result<&mut LocalMove> {
         let moving = self
-            .moving
+            .change
             .as_mut()
+            .and_then(|change| change.moves.get_mut(&handoff.range.end_inclusive))
             .filter(|moving| moving.handoff == *handoff)
             .ok_or_else(|| invalid("no matching prepared handoff"))?;
         if moving.phase != expected {
@@ -172,37 +261,57 @@ impl State {
 }
 
 impl Node {
-    fn prepare(&self, handoff: Handoff, before: &View) -> io::Result<()> {
+    fn begin(&self, before: &View, pending: View) -> io::Result<()> {
+        let change = LocalChange::new(&self.id, before, pending)?;
         let mut state = self.lock();
-        if state.moving.is_some() {
-            return Err(invalid("node already has a prepared handoff"));
+        if state.change.is_some() {
+            return Err(invalid("node already has a prepared change"));
         }
-        let phase = if self.id == handoff.donor.member.id {
-            Phase::DonorReady
-        } else if self.id == handoff.receiver.member.id {
-            Phase::ReceiverReady
-        } else {
-            return Err(invalid("node is not a handoff participant"));
-        };
         match &state.installed {
             Some(view)
                 if view.epoch() == before.epoch() && view.endpoints() == before.endpoints() => {}
-            None if phase == Phase::ReceiverReady
-                && before.endpoint(&self.id).is_none()
-                && state.store.key_count() == 0 => {}
+            None if before.endpoint(&self.id).is_none() && state.store.key_count() == 0 => {}
             _ => return Err(invalid("installed grant does not match handoff base view")),
         }
-        state.moving = Some(LocalMove { handoff, phase });
+        state.change = Some(change);
+        Ok(())
+    }
+
+    fn finalize(&self, epoch: u64) -> io::Result<()> {
+        let mut state = self.lock();
+        let change = state
+            .change
+            .as_ref()
+            .filter(|change| change.pending.epoch() == epoch)
+            .ok_or_else(|| invalid("no matching change to finalize"))?;
+        if change.unfinished != 0 {
+            return Err(invalid("cannot finalize with unfinished local ranges"));
+        }
+        let LocalChange { pending, moves, .. } = state.change.take().expect("checked change");
+        // Identical serving rights on either side of this atomic update.
+        let old = state.installed.replace(pending);
+        drop(state);
+        drop((old, moves));
         Ok(())
     }
 
     fn advance(&self, handoff: &Handoff, expected: Phase, next: Phase) -> io::Result<()> {
-        self.lock().moving_in(handoff, expected)?.phase = next;
+        let mut state = self.lock();
+        state.moving_in(handoff, expected)?.phase = next;
+        // These are the only terminal phases; each range reaches one at most once.
+        if matches!(next, Phase::Active | Phase::Cleaned) {
+            state.change.as_mut().expect("matched change").unfinished -= 1;
+        }
         Ok(())
     }
 
     async fn fence(&self, handoff: &Handoff) -> io::Result<()> {
-        self.advance(handoff, Phase::DonorReady, Phase::Fencing)?;
+        let drained = {
+            let mut state = self.lock();
+            let moving = state.moving_in(handoff, Phase::DonorReady)?;
+            moving.phase = Phase::Fencing;
+            moving.drained.clone()
+        };
         loop {
             let has_active = {
                 let state = self.lock();
@@ -214,7 +323,7 @@ impl Node {
             if !has_active {
                 return self.advance(handoff, Phase::Fencing, Phase::Drained);
             }
-            self.drained.notified().await;
+            drained.notified().await;
         }
     }
 
@@ -286,11 +395,8 @@ impl Node {
     }
 }
 
-async fn prepare(conn: &mut Connection, node: &Arc<Node>, header: Request) -> io::Result<()> {
-    let range = HashRange {
-        start_exclusive: parse_field(&header[2])?,
-        end_inclusive: parse_field(&header[3])?,
-    };
+async fn receive_begin(conn: &mut Connection, node: &Arc<Node>, target: &[u8]) -> io::Result<()> {
+    check_target(target, &node.id)?;
     let before = wire::read_frame(conn).await?;
     let after = wire::read_frame(conn).await?;
     let node = node.clone();
@@ -298,11 +404,7 @@ async fn prepare(conn: &mut Connection, node: &Arc<Node>, header: Request) -> io
     tokio::task::spawn_blocking(move || {
         let before = View::from_fields(before)?;
         let after = View::from_fields(after)?;
-        let handoff = Handoff::between(&before, &after, range)?;
-        if handoff.header(b"PREPARE") != header {
-            return Err(invalid("prepare header disagrees with views"));
-        }
-        node.prepare(handoff, &before)
+        node.begin(&before, after)
     })
     .await
     .map_err(io::Error::other)?
@@ -313,17 +415,35 @@ pub(super) async fn handle(
     node: &Arc<Node>,
     header: Request,
 ) -> io::Result<()> {
-    let [tag, _, _, _, _, _] = header.as_slice() else {
-        return wire::write_result(conn, Err(invalid("unknown or malformed storage RPC"))).await;
+    let (tag, end) = match header.as_slice() {
+        [tag, target] if tag == b"BEGIN" => {
+            let result = receive_begin(conn, node, target).await;
+            return wire::write_result(conn, result.map(|()| vec![])).await;
+        }
+        [tag, target, epoch] if tag == b"FINALIZE" => {
+            let result = async {
+                check_target(target, &node.id)?;
+                let epoch = parse_field(epoch)?;
+                let node = node.clone();
+                // Reclaiming the previous ring and range table can be expensive.
+                tokio::task::spawn_blocking(move || node.finalize(epoch))
+                    .await
+                    .map_err(io::Error::other)?
+            }
+            .await;
+            return wire::write_result(conn, result.map(|()| vec![])).await;
+        }
+        [tag, _, _, end, _, _] => (tag, parse_field::<u64>(end)?),
+        _ => {
+            return wire::write_result(conn, Err(invalid("unknown or malformed storage RPC")))
+                .await;
+        }
     };
-    if tag == b"PREPARE" {
-        let result = prepare(conn, node, header).await;
-        return wire::write_result(conn, result.map(|()| vec![])).await;
-    }
     let handoff = node
         .lock()
-        .moving
+        .change
         .as_ref()
+        .and_then(|change| change.moves.get(&end))
         .map(|moving| moving.handoff.clone());
     let Some(handoff) = handoff.filter(|handoff| handoff.header(tag) == header) else {
         return wire::write_result(conn, Err(invalid("no matching prepared handoff"))).await;

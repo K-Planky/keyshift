@@ -2,17 +2,17 @@
 
 Keyshift is an in-memory Redis-compatible cluster built with Rust and Tokio.
 Separate storage nodes, routers and one coordinator use a consistent hash ring
-for placement. With fixed membership, clients can use unmodified `redis-cli`
-against any router, and `cluster-ctl status` reports membership and key counts.
-Live joins and drains are not implemented yet.
+for placement. Clients use unmodified `redis-cli` against any router.
+`cluster-ctl` can add a node live and report membership, key counts and change
+progress. Draining and removing nodes is not implemented yet.
 
 ## Prerequisites
 
 - [rustup](https://rustup.rs/) and a native linker. The repository pins stable
   Rust **1.99.0**, including Cargo, rustfmt and Clippy. Run Cargo from the
   repository root to use that pin.
-- `redis-cli` for the static cluster walkthrough below. For later live
-  migration testing, follow the course's
+- `redis-cli` for the cluster walkthrough below. For black-box migration
+  testing, follow the course's
   [`mrc-check` README](https://github.com/cs-muic/goms-2026-t1-tools/tree/main/mrc-check)
   to build or install the checker. Neither tool is required for Cargo checks.
 
@@ -38,7 +38,7 @@ without logging raw keys or values. Put unit tests next to their modules and
 integration tests for public behavior in `tests/`. Use real TCP for
 cross-process checks.
 
-## Run a static cluster
+## Run a cluster
 
 Build with `cargo build --locked`, then run each of these in its own terminal
 from the repository root, starting the storage nodes first:
@@ -100,14 +100,45 @@ redis-cli -p 6380 PING 'hello router'
 redis-cli -p 6380 SELECT 0
 ```
 
-Counts are the number of distinct stored keys (an entire list counts as one),
-exact per node when sampled, not a simultaneous cluster-wide snapshot. Status
-queries all members in turn; a failed count makes it exit nonzero rather than
-print a guessed count. Internal RPCs assume eventual replies and don't impose
-an application deadline; a slow member can delay status but not view fetches.
-`cargo test --locked --test cluster_tcp` exercises the same RESP2 API, guarded
-storage, stale routing and populated status across separate processes. Stop the
-static demo with Ctrl-C in each terminal when done; its data is in memory.
+### Add a node while clients are connected
+
+Start a fresh, empty storage process in another terminal, then run the add
+command. Its address must be reachable from the coordinator, existing storage
+nodes, and routers.
+
+```sh
+./target/debug/storage-node --listen 127.0.0.1:7003 --id gamma --vnodes 128
+```
+
+```sh
+./target/debug/cluster-ctl --coordinator 127.0.0.1:7000 add-node 127.0.0.1:7003
+# added 127.0.0.1:7003 at epoch 2
+./target/debug/cluster-ctl --coordinator 127.0.0.1:7000 status
+redis-cli -p 6380 GET greeting
+redis-cli -p 6379 LRANGE tasks 0 -1
+```
+
+For a join, the coordinator discovers the new node's ID and `--vnodes` (128
+if omitted); the initial members' counts still come from `coordinator --node`.
+An overlapping add returns a busy error. Exit 0 means the new ring is installed
+on all members and donor copies have been cleaned up, not just that the add
+was accepted. A disconnected CLI does not cancel a change already in progress.
+
+Run `status` in a separate terminal during an add. Once read-only preflight
+passes, it reports the committed and target epochs, the phase, ranges
+published (`ready`) and ranges cleaned.
+Until commit, node rows cover both existing members and the joiner. Counts are
+physical keys (a whole list counts as one); staged and retained copies can be
+included during a move. Progress is a snapshot, while counts are independent
+per-node samples taken afterward. Counts have a one-second diagnostic deadline:
+status reports an unavailable count during a change, or exits nonzero if a
+count fails while idle. The read-only join discovery also has a one-second
+deadline; if a valid node is too slow to identify itself, retry the add. Data and
+transfer RPCs don't use these deadlines.
+
+`cargo test --locked --test cluster_tcp` exercises the RESP2 API and live joins
+across separate processes. Stop the demo with Ctrl-C in each terminal when
+done; its data is in memory.
 
 ## Ring placement
 
@@ -160,9 +191,9 @@ commands follow the [Redis command reference](https://redis.io/docs/latest/comma
 
 Each router caches its own immutable snapshot and refreshes on a typed
 ownership refusal or a connection failure before request submission. Either
-means the command did not run. The router accepts only a newer epoch and tries
-again once if the refreshed view routes that key to a different address.
-Only a typed fence refusal makes the router back off (10 ms) and refresh
+means the command did not run. The router accepts only a newer routing
+version and retries if the refreshed view routes that key to a different
+address. Only a typed fence refusal makes the router back off (10 ms) and refresh
 repeatedly while the destination is unchanged. After attempting to submit a
 command, the router waits for a definitive reply with no application deadline.
 Storage command errors are returned as-is. A transport failure after submission
@@ -171,16 +202,13 @@ Other client connections can make progress while one waits.
 
 ## Ownership and migration protocol
 
-The storage nodes implement one range handoff over TCP (`src/node/handoff.rs`),
-from preparation through donor cleanup. The process test
-`cargo test --locked --test cluster_tcp handoff::` uses a test-only view
-publisher to hold and release the move. The production coordinator still
-serves only the initial view. The plan below includes the remaining work:
-serialize membership changes, compute disjoint `Ring::changes_to` intervals
-from committed epoch `E` to pending epoch `E+1`, publish routing incrementally,
-and install the final view on all participants. A join needs a reachable,
-empty node without serving grants; a drain needs a remaining owner. Invalid
-and overlapping membership requests must have no effect.
+`src/coordinator.rs` serializes joins. It validates a reachable, empty node
+without serving grants, then computes the disjoint `Ring::changes_to` intervals
+from committed epoch `E` to pending epoch `E+1`. `src/node/handoff.rs` enforces
+change-scoped grants and transfers each interval over TCP. The process test
+`cargo test --locked --test cluster_tcp join::` holds transfer and finalization
+RPCs while real routers, the CLI and the coordinator continue running. Draining
+will use the same handoff rule but is not yet wired into the coordinator.
 
 ### Placement is not permission
 
@@ -196,12 +224,12 @@ repeated keys, without promising a multi-key snapshot.
 
 ### Move one interval at a time
 
-1. **Prepare.** Give both peers the same base and pending views to validate
-   the exact donor/receiver pair and changed interval. Preparation changes no
-   grants. The future coordinator advances ranges in diff order. Range
-   messages name the pending epoch, exact interval and participants. Reject
-   out-of-phase messages: a late prepare, install or finalize cannot reopen a
-   fence, reinstall data over a serving copy, or move the epoch backward.
+1. **Prepare.** Give every participant the same base and pending views once
+   per change. Each node checks its base grant (or that it is fresh), derives
+   its local intervals, and makes no grant changes. The coordinator advances
+   ranges in diff order. Range messages name the pending epoch, exact interval
+   and participants. Out-of-phase messages cannot reopen a fence, reinstall
+   data over a serving copy, or move the epoch backward.
 2. **Fence the donor.** Checking the grant and registering an admitted command
    are atomic with respect to closing the fence. Execute local operations on
    each key serially. A command admitted before the fence remains registered
@@ -248,11 +276,13 @@ writes run only on the receiver. A write reply is produced only after local
 execution and can arrive after cutover without losing the write. For lists,
 this preserves the order and multiplicity of pushes, not just the length.
 
-The coordinator can expose a coherent routing snapshot as the committed ring
-plus the pending ring and the ready prefix of ordered changed intervals. Only
-that prefix routes to the pending owners. Routers cache their own snapshots and
-never replace one with an older `(committed epoch, ready prefix length)`.
-Keep routing and status available while waiting on transfer RPCs. The fence
+The coordinator publishes a coherent routing snapshot: the committed ring
+plus, once any range is ready, the pending ring and the ready prefix of ordered
+changed intervals. A single clockwise arc represents that prefix because the
+gaps between its ranges have unchanged owners. Only keys in the arc consult
+the pending ring. Routers never replace a cached snapshot with an older
+`(committed epoch, ready prefix length)`. Routing and status remain independent
+of waiting on transfer RPCs. The fence
 covers a diff interval, not a node or all ranges in the change. Track admitted
 operations by hash so the fence can wait only for those in its interval. Index
 stored keys by hash (with raw keys distinguishing collisions) so the copy and
@@ -277,11 +307,12 @@ stopped leaver's address) also permits a refresh and retry. Once a request
 may have reached a node, wait for its reply: slowness or a timeout is not
 permission to replay it. An unexpected transport failure with no definitive
 reply is an unknown outcome, not a redirect or success.
-Likewise, a missing control acknowledgement does not advance a phase; on an
-unexpected transfer failure after fencing, report the phase and leave the
-change incomplete (no new membership change) rather than reopening the donor
-or discarding the image. Include the epoch, phase and peer in diagnostics,
-not the raw keys or values.
+Likewise, a missing control acknowledgement does not advance a phase. If an
+unexpected error occurs after preflight, the CLI fails and status reports the
+stopped phase and peer. The coordinator keeps its published prefix and blocks
+further membership changes. It does not reopen a fence or discard the image;
+clients on a still-fenced interval may keep waiting. Recovery from a failed
+transfer is outside the no-crash, eventual-delivery model.
 
 Use one data RPC per internal TCP connection. The router sends only
 once an accepted handler signals it is ready, so a connection closed before
@@ -342,10 +373,17 @@ The TCP phase test reproduced the failure. The receiver now changes phase
 only after the donor accepts the copy, and the test checks that the same
 handoff can proceed after the early refusal.
 
+The first live-join preflight waited indefinitely for a storage readiness
+marker. The invalid-join test pointed it at a router's RESP port: both sides
+waited for the other to send first, and the membership permit stayed busy.
+Read-only discovery now has a deadline; the test verifies the request fails
+without changing the epoch or grants. Transfer writes still have no such
+deadline or implied permission to retry.
+
 ## Scope
 
-The cluster will support live joins and drains, protect acknowledged writes
-across a move, and prevent two nodes from serving the same key. Reads during
+Live joins protect acknowledged writes across a move and prevent two nodes
+from serving the same key. Reads during
 a move may be stale; linearizability is not a goal. The failure model assumes
 no process crashes and eventual message delivery, with slow messages and
 paused routers allowed. Replication, persistence and crash recovery are out
