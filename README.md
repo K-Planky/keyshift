@@ -11,8 +11,9 @@ and change progress.
 - [rustup](https://rustup.rs/) and a native linker. The repository pins stable
   Rust **1.99.0**, including Cargo, rustfmt and Clippy. Run Cargo from the
   repository root to use that pin.
-- `redis-cli` for the cluster walkthrough below. For black-box migration
-  testing, follow the course's
+- The local demo scripts require Linux 5.3+ with `/proc` mounted and Python
+  3.9+ (standard library only). Install `redis-cli` for the walkthrough.
+  For black-box migration testing, follow the course's
   [`mrc-check` README](https://github.com/cs-muic/goms-2026-t1-tools/tree/main/mrc-check)
   to build or install the checker. Neither tool is required for Cargo checks.
 
@@ -40,57 +41,25 @@ cross-process checks.
 
 ## Run a cluster
 
-Build with `cargo build --locked`, then run each of these in its own terminal
-from the repository root, starting the storage nodes first:
+From the repository root, build and start the single-machine demo:
 
 ```sh
-./target/debug/storage-node --listen 127.0.0.1:7001 --id alpha
-./target/debug/storage-node --listen 127.0.0.1:7002 --id beta
-./target/debug/coordinator --listen 127.0.0.1:7000 \
-  --node alpha 127.0.0.1:7001 128 --node beta 127.0.0.1:7002 128
+cargo build --locked --release
+./scripts/cluster.py start
 ```
 
-A node's `--listen` is its **bind** address; the coordinator's `--node` takes
-an ID, a **reachable advertised** IP and port, and a positive vnode count.
-For other hosts, advertise their internal IPs rather than loopback or a
-wildcard address. Use IPv4 `ip:port` or IPv6 `[ip]:port` literals. IDs are
-case-sensitive (1–64 ASCII letters, digits, `_`, `.`, or `-`); keep them
-stable if addresses change. Initial configuration needs distinct IDs and
-advertised addresses, up to 341 nodes and 1,000,000 total vnodes. Internal
-listeners aren't authenticated or encrypted: bind/firewall them so only
-trusted cluster peers and operators can reach them.
+The launcher starts three empty storage nodes (ports 7001–7003), waits for
+coordinator bootstrap and `status` (port 7000), then waits for both routers
+(6379 and 6380) to load a view and listen. All addresses are on `127.0.0.1`
+by default. `run/` contains each process's log and a PID file containing only
+its PID, for example `run/router-6380.pid`. A failed start stops any processes
+it launched and leaves their logs to diagnose the failure.
 
-A storage node prints its listen address once bound, but it starts with no
-serving rights. Run only one coordinator. The coordinator waits for an epoch
-1 grant acknowledgement from every configured node before printing its
-listen address and publishing the view. It closes connections without a
-readiness marker during bootstrap; a successful TCP connect isn't a readiness
-check. If startup fails partway through, no view is published. Earlier grants
-are not rolled back: retry with the **identical** configuration once the
-problem is resolved, or stop all processes and start with fresh empty nodes.
-This is not a crash recovery mechanism.
-
-After coordinator readiness, start two independent routers in their own terminals:
+Check epoch 1 and zero keys per node, then try both routers:
 
 ```sh
-./target/debug/router --listen 127.0.0.1:6379 --coordinator 127.0.0.1:7000
-./target/debug/router --listen 127.0.0.1:6380 --coordinator 127.0.0.1:7000
-```
-
-Each router must be able to reach both the coordinator and all advertised node
-addresses. The router prints its listen address only after fetching its initial
-view from the coordinator and binding. Connect clients to the routers, not to
-storage nodes. The router client listener is also unauthenticated and
-unencrypted; expose it only to trusted clients.
-
-Once the routers are listening, check the empty cluster and try both endpoints:
-
-```sh
-./target/debug/cluster-ctl --coordinator 127.0.0.1:7000 status
-# epoch 1
-# change idle
-# node alpha 127.0.0.1:7001 vnodes=128 keys=0
-# node beta 127.0.0.1:7002 vnodes=128 keys=0
+./target/release/cluster-ctl --coordinator 127.0.0.1:7000 status
+# epoch 1, change idle, alpha/beta/gamma each keys=0
 redis-cli -p 6379 SET greeting hello
 redis-cli -p 6380 GET greeting
 redis-cli -p 6380 RPUSH tasks first second
@@ -102,18 +71,15 @@ redis-cli -p 6380 SELECT 0
 
 ### Add a node while clients are connected
 
-Start a fresh, empty storage process in another terminal, then run the add
-command. Its address must be reachable from the coordinator, existing storage
-nodes, and routers.
+Use the same hook the checker will use. It starts an empty node but does not
+add it to the ring. Its last stdout line is the address; logs go to `run/`.
 
 ```sh
-./target/debug/storage-node --listen 127.0.0.1:7003 --id gamma --vnodes 128
-```
-
-```sh
-./target/debug/cluster-ctl --coordinator 127.0.0.1:7000 add-node 127.0.0.1:7003
-# added 127.0.0.1:7003 at epoch 2
-./target/debug/cluster-ctl --coordinator 127.0.0.1:7000 status
+joiner=$(MRC_NODE_SEQ=1 ./scripts/cluster.py start-node)
+# joiner is 127.0.0.1:7004
+./target/release/cluster-ctl --coordinator 127.0.0.1:7000 add-node "$joiner"
+# added 127.0.0.1:7004 at epoch 2
+./target/release/cluster-ctl --coordinator 127.0.0.1:7000 status
 redis-cli -p 6380 GET greeting
 redis-cli -p 6379 LRANGE tasks 0 -1
 ```
@@ -129,21 +95,21 @@ Use the node's advertised address. Leave it running until the removal
 command succeeds:
 
 ```sh
-./target/debug/cluster-ctl --coordinator 127.0.0.1:7000 remove-node 127.0.0.1:7003
-# removed 127.0.0.1:7003 at epoch 3
-./target/debug/cluster-ctl --coordinator 127.0.0.1:7000 status
+./target/release/cluster-ctl --coordinator 127.0.0.1:7000 remove-node "$joiner"
+# removed 127.0.0.1:7004 at epoch 3
+./target/release/cluster-ctl --coordinator 127.0.0.1:7000 status
 redis-cli -p 6379 LRANGE tasks 0 -1
 redis-cli -p 6380 GET greeting
 ```
 
 Exit 0 means all moved ranges have been activated, the donor copies have
 been cleaned up, and all participants have installed the new ring. The
-removed process is not stopped by the CLI. Now Ctrl-C in its terminal (or
-send SIGTERM on Unix). It stops listening and finishes already accepted
+removed process is not stopped by the CLI. It's safe to leave it for the
+launcher's cleanup. If running it by hand, you can now press Ctrl-C in its
+terminal (or send SIGTERM). It stops listening and finishes already accepted
 exchanges, so shutdown can wait on a paused router without delaying the
-drain itself. To re-add the same ID later, start a fresh storage process;
-the removed process retains its installed epoch and is not a fresh joiner.
-Removal rejects unknown addresses and the last remaining member.
+drain itself. To join again, start a fresh process: the removed process retains
+its installed epoch. Removal rejects unknown addresses and the last member.
 
 ### Monitor membership changes
 
@@ -163,8 +129,100 @@ deadline; if a valid node is too slow to identify itself, retry the add. Data an
 transfer RPCs don't use these deadlines.
 
 `cargo test --locked --test cluster_tcp` exercises the RESP2 API, joins and
-drains across separate processes. Stop the demo with Ctrl-C in each terminal
-when done; its data is in memory.
+drains across separate processes. After a release build, with the default
+ports free, run `python3 tests/operator_smoke.py` to check the launcher, CLI,
+and cleanup across two fresh starts.
+
+### Run the course checker
+
+Start from a fresh cluster so membership and node sequence numbers match the
+command below. With `mrc-check` on `PATH`, run from the repository root:
+
+```sh
+./scripts/cluster.py stop
+./scripts/cluster.py start
+mrc-check run \
+  --router 127.0.0.1:6379 --router 127.0.0.1:6380 \
+  --node 127.0.0.1:7001 --node 127.0.0.1:7002 --node 127.0.0.1:7003 \
+  --start-node './scripts/cluster.py start-node' \
+  --ctl './target/release/cluster-ctl --coordinator 127.0.0.1:7000' \
+  --router-pid @run/router-6380.pid \
+  --history run/checker.jsonl
+./scripts/cluster.py stop
+```
+
+The default schedule pauses the second router, adds a node while it's paused,
+resumes the router and later drains an initial node. For manual changes under
+load, add `--schedule '' --duration 90s` and run the add/drain commands in
+another terminal while the workload is active. Keep the history if the checker
+fails; `mrc-check check run/checker.jsonl` replays the analysis.
+
+### Cleanup and alternate ports
+
+`./scripts/cluster.py stop` discards all in-memory data. It stops the initial
+cluster and every node started by the hook, even if a node was never added or
+was already drained. It resumes stopped processes for termination and force
+stops tracked processes that do not exit within three seconds. It verifies
+ownership and signals through Linux process handles (pidfds), not raw PIDs
+from files that might now refer to unrelated processes. Logs are left in
+place (overwritten by the next start for that process); PID files and cluster
+state are removed. Run `start` again for a new, empty epoch 1 cluster. This
+is a demo lifecycle tool, not a monitor or crash-recovery service. Stop the
+checker and any operators before tearing down the cluster.
+
+If the defaults are in use, choose another set of ports and a dedicated,
+private runtime directory. Pass `--run-dir` **before** the subcommand in
+all launcher commands, including the checker hook:
+
+```sh
+./scripts/cluster.py --run-dir run/alternate start \
+  --coordinator-port 17000 --node-base-port 17001 --router-base-port 16379 \
+  --join-base-port 17004 --vnodes 64
+MRC_NODE_SEQ=2 ./scripts/cluster.py --run-dir run/alternate start-node
+# prints 127.0.0.1:17005; does not join the cluster
+./scripts/cluster.py --run-dir run/alternate stop
+```
+
+The hook uses the saved launch configuration. `MRC_NODE_SEQ` defaults to 1;
+port = join base port + sequence − 1. Use an unused sequence for each new
+node in a run. For alternate settings update the checker's router and initial
+node addresses, `--ctl` coordinator and binary path, and PID file path (e.g.
+`@run/alternate/router-16380.pid`). See `./scripts/cluster.py start --help`
+for `--host` and `--bin-dir` (e.g. `target/debug`). The configured ports must be
+free, and the host must be a reachable local IPv4 address. Keep one run per
+runtime directory; use the launcher to stop it instead of deleting PID files.
+
+### Run roles by hand or across hosts
+
+For example, run these in separate terminals, waiting for the storage nodes
+first, then the coordinator, then the routers:
+
+```sh
+./target/release/storage-node --listen 127.0.0.1:7001 --id alpha
+./target/release/storage-node --listen 127.0.0.1:7002 --id beta
+./target/release/coordinator --listen 127.0.0.1:7000 \
+  --node alpha 127.0.0.1:7001 128 --node beta 127.0.0.1:7002 128
+./target/release/router --listen 127.0.0.1:6379 --coordinator 127.0.0.1:7000
+./target/release/router --listen 127.0.0.1:6380 --coordinator 127.0.0.1:7000
+```
+
+A node's `--listen` is its bind address; `coordinator --node` takes an ID,
+a reachable advertised IP and port, and a positive vnode count. Across
+hosts, advertise their internal IPs, not loopback or a wildcard. Use IPv4
+`ip:port` or IPv6 `[ip]:port` literals. IDs are case-sensitive (1–64 ASCII
+letters, digits, `_`, `.`, or `-`); use distinct, stable IDs and distinct
+advertised addresses. The limits are 341 nodes and 1,000,000 total vnodes.
+All listeners are unauthenticated and unencrypted: only expose them to
+trusted clients, peers and operators. Connect Redis clients to the routers.
+
+Each role prints its `listening` line when ready. A bound storage node starts
+with no serving rights. Run only one coordinator: it publishes epoch 1 only
+after every initial node acknowledges its grant. A TCP connect during
+bootstrap is not a readiness check. On failed bootstrap no view is published
+and earlier grants are not rolled back: retry the identical configuration or
+stop all processes and start fresh. Each router fetches its initial view
+before listening and must be able to reach the coordinator and all advertised
+nodes. Stop roles run by hand with Ctrl-C in their respective terminals.
 
 ## Ring placement
 
