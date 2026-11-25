@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Cue card shortcuts for the default, single-machine topology (see README).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dir=run/demo
+launcher=(./scripts/cluster.py --run-dir "$dir")
+ctl=(./target/release/cluster-ctl --coordinator 127.0.0.1:7000)
+run() {
+    printf '+ ' >&2; printf '%q ' "$@" >&2; printf '\n' >&2
+    "$@"
+}
+preflight() {
+    local tool
+    for tool in target/release/{cluster-ctl,coordinator,router,storage-node}; do
+        if ! command -v "$tool" >/dev/null; then echo "Missing executable: $tool" >&2; return 1; fi
+    done
+    python3 -B scripts/demo-check.py preflight
+    echo 'Demo binaries, launcher, runtime directory and ports look ready.'
+}
+ready() {
+    python3 -B scripts/demo-check.py ready
+}
+usage='Usage: scripts/demo {preflight|start|status|watch|join|drain|workload|stop}'
+[[ $# == 1 ]] || { echo "$usage" >&2; exit 2; }
+case $1 in
+    preflight) preflight ;;
+    start)
+        preflight
+        run "${launcher[@]}" start
+        date -u '+=== Demo cluster started %FT%TZ ===' >> "$dir/cues.log" ;;
+    status) ready; run "${ctl[@]}" status ;;
+    watch)
+        ready
+        command -v watch >/dev/null || { echo 'Install procps watch, or use scripts/demo status.' >&2; exit 1; }
+        exec watch -n 1 -d -x "${ctl[@]}" status ;;
+    join|drain)
+        ready
+        {
+            date -u
+            if [[ $1 == join ]]; then
+                joiner=$(run env MRC_NODE_SEQ=1 "${launcher[@]}" start-node) || exit $?
+                run "${ctl[@]}" add-node "$joiner" || exit $?
+            else
+                run "${ctl[@]}" remove-node 127.0.0.1:7004 || exit $?
+            fi
+            run "${ctl[@]}" status
+        } 2>&1 | tee -a "$dir/cues.log" ;;
+    workload)
+        ready
+        command -v mrc-check >/dev/null || { echo 'Put mrc-check on PATH to run the workload.' >&2; exit 1; }
+        evidence=$(mktemp -d "$dir/workload.XXXXXX")
+        echo "Checker evidence: $evidence"
+        run mrc-check run --router 127.0.0.1:6379 --router 127.0.0.1:6380 \
+            --node 127.0.0.1:7001 --node 127.0.0.1:7002 --node 127.0.0.1:7003 \
+            --start-node "${launcher[*]} start-node" --ctl "${ctl[*]}" \
+            --router-pid "@$dir/router-6380.pid" --schedule '' --duration 90s \
+            --seed 12 --history "$evidence/history.jsonl" 2>&1 | tee "$evidence/workload.log" ;;
+    stop) run "${launcher[@]}" stop ;;
+    -h|--help) echo "$usage" ;;
+    *) echo "$usage" >&2; exit 2 ;;
+esac

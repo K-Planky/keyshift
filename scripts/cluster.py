@@ -224,6 +224,16 @@ def stop_cluster(directory, state, config):
     state.unlink()
 
 
+def check_pidfds():
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        raise RuntimeError("the demo harness requires Linux pidfds and Python 3.9+")
+    fd = os.pidfd_open(os.getpid())
+    try:
+        signal.pidfd_send_signal(fd, 0)
+    finally:
+        os.close(fd)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", type=Path, default=ROOT / "run")
@@ -243,9 +253,7 @@ def main():
     state = directory / ".cluster.json"
     try:
         # Check support before launching processes that the harness must later stop.
-        if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
-            raise RuntimeError("the demo harness requires Linux pidfds and Python 3.9+")
-        os.close(os.pidfd_open(os.getpid()))
+        check_pidfds()
         signal.signal(signal.SIGINT, note_interrupt)
         signal.signal(signal.SIGTERM, note_interrupt)
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)

@@ -17,6 +17,23 @@ and change progress.
   [`mrc-check` README](https://github.com/cs-muic/goms-2026-t1-tools/tree/main/mrc-check)
   to build or install the checker. Neither tool is required for Cargo checks.
 
+## Live demo cue card
+
+Follow [DEMO.md](DEMO.md) for the two-key warm-up, live checker cues,
+optional audience display, and cleanup.
+
+If the grader drives the checker, use their workload instead of starting a
+second one. Only trigger manual changes with an empty checker schedule.
+For this launcher, the local PID argument is
+`--router-pid @run/demo/router-6380.pid` and the hook is
+`--start-node './scripts/cluster.py --run-dir run/demo start-node'`.
+On a failure, don't repeat a membership command blindly. Show
+`scripts/demo status` and keep `run/demo/cues.log` (CLI replies), the printed
+`workload.*/` directory (progress and checker history), and the process logs
+before starting over. Use `mrc-check check <history-file>` to recheck a completed
+history. For the automated paused-router scenario and full underlying commands,
+see [Run the course checker](#run-the-course-checker).
+
 ## Development
 
 ```sh
