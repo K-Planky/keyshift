@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    future::Future,
     io,
     net::SocketAddr,
     num::NonZeroU32,
@@ -328,13 +329,22 @@ impl Node {
     }
 }
 
-pub async fn run(listener: TcpListener, id: String, join_vnodes: NonZeroU32) -> io::Result<()> {
+pub async fn run(
+    listener: TcpListener,
+    id: String,
+    join_vnodes: NonZeroU32,
+    shutdown: impl Future<Output = io::Result<()>>,
+) -> io::Result<()> {
     check_id(&id)?;
     println!("storage-node listening {}", listener.local_addr()?);
     let node = Arc::new(Node::new(id));
-    wire::serve(listener, "storage-node", NODE_READY, move |conn| {
-        handle(conn, node.clone(), join_vnodes)
-    })
+    wire::serve(
+        listener,
+        "storage-node",
+        NODE_READY,
+        shutdown,
+        move |conn| handle(conn, node.clone(), join_vnodes),
+    )
     .await
 }
 

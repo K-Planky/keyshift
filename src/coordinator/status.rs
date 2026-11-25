@@ -9,11 +9,12 @@ use crate::node;
 use crate::resp::Request;
 use crate::wire::{self, Connection, invalid, parse_field, text};
 
-use super::{Coordinator, query};
+use super::{ChangeKind, Coordinator, query};
 
 #[derive(Debug)]
 pub struct Status {
-    /// Participants: committed members if idle, target membership during add.
+    /// Participants: committed view if idle, otherwise the larger of the base
+    /// and target views. For a drain this still includes the leaver.
     pub view: View,
     pub change: Option<ChangeStatus>,
     /// Physical keys in endpoint order. During a change a count may be
@@ -24,7 +25,9 @@ pub struct Status {
 #[derive(Debug, Clone)]
 pub struct ChangeStatus {
     pub committed_epoch: u64,
-    pub joiner: SocketAddr,
+    pub target_epoch: u64,
+    pub kind: ChangeKind,
+    pub addr: SocketAddr,
     pub phase: String,
     pub ready: usize,
     pub cleaned: usize,
@@ -36,7 +39,9 @@ impl ChangeStatus {
     fn fields(&self) -> Request {
         vec![
             self.committed_epoch.to_string().into_bytes(),
-            self.joiner.to_string().into_bytes(),
+            self.target_epoch.to_string().into_bytes(),
+            self.kind.tag().to_vec(),
+            self.addr.to_string().into_bytes(),
             self.phase.as_bytes().to_vec(),
             self.ready.to_string().into_bytes(),
             self.cleaned.to_string().into_bytes(),
@@ -48,9 +53,21 @@ impl ChangeStatus {
     fn from_fields(fields: Request) -> io::Result<Option<Self>> {
         match fields.as_slice() {
             [] => Ok(None),
-            [epoch, joiner, phase, ready, cleaned, total, failure] => Ok(Some(Self {
-                committed_epoch: parse_field(epoch)?,
-                joiner: parse_field(joiner)?,
+            [
+                base,
+                target,
+                kind,
+                addr,
+                phase,
+                ready,
+                cleaned,
+                total,
+                failure,
+            ] => Ok(Some(Self {
+                committed_epoch: parse_field(base)?,
+                target_epoch: parse_field(target)?,
+                kind: ChangeKind::from_tag(kind)?,
+                addr: parse_field(addr)?,
                 phase: text(phase)?.to_owned(),
                 ready: parse_field(ready)?,
                 cleaned: parse_field(cleaned)?,
@@ -97,7 +114,7 @@ impl Coordinator {
             let (view, change) = {
                 let state = self.state.lock().unwrap();
                 match &state.change {
-                    Some(change) => (change.target.clone(), Some(change.status.clone())),
+                    Some(change) => (change.participants.clone(), Some(change.status.clone())),
                     None => (state.committed.clone(), None),
                 }
             };

@@ -1,4 +1,4 @@
-use std::{env, error::Error, net::SocketAddr};
+use std::{env, error::Error, io, net::SocketAddr};
 
 use tokio::net::TcpListener;
 
@@ -24,6 +24,28 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|error| format!("storage-node bind {addr}: {error}"))?;
-    keyshift::node::run(listener, id.clone(), join_vnodes).await?;
+    keyshift::node::run(listener, id.clone(), join_vnodes, shutdown_signal()?).await?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn shutdown_signal() -> io::Result<impl Future<Output = io::Result<()>>> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    // Register before reporting readiness. The listener closes first, but
+    // accepted handlers must outlive it so a drain never implies a replay.
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+        Ok(())
+    })
+}
+
+#[cfg(not(unix))]
+fn shutdown_signal() -> io::Result<impl Future<Output = io::Result<()>>> {
+    Ok(tokio::signal::ctrl_c())
 }

@@ -3,8 +3,8 @@
 Keyshift is an in-memory Redis-compatible cluster built with Rust and Tokio.
 Separate storage nodes, routers and one coordinator use a consistent hash ring
 for placement. Clients use unmodified `redis-cli` against any router.
-`cluster-ctl` can add a node live and report membership, key counts and change
-progress. Draining and removing nodes is not implemented yet.
+`cluster-ctl` can add or drain a node live and report membership, key counts
+and change progress.
 
 ## Prerequisites
 
@@ -119,26 +119,52 @@ redis-cli -p 6379 LRANGE tasks 0 -1
 ```
 
 For a join, the coordinator discovers the new node's ID and `--vnodes` (128
-if omitted); the initial members' counts still come from `coordinator --node`.
-An overlapping add returns a busy error. Exit 0 means the new ring is installed
-on all members and donor copies have been cleaned up, not just that the add
-was accepted. A disconnected CLI does not cancel a change already in progress.
+if omitted); the initial members' vnode counts still come from
+`coordinator --node`. Exit 0 means the ring is installed and donor copies
+are cleaned up, not just that the join was accepted.
 
-Run `status` in a separate terminal during an add. Once read-only preflight
-passes, it reports the committed and target epochs, the phase, ranges
-published (`ready`) and ranges cleaned.
-Until commit, node rows cover both existing members and the joiner. Counts are
-physical keys (a whole list counts as one); staged and retained copies can be
-included during a move. Progress is a snapshot, while counts are independent
-per-node samples taken afterward. Counts have a one-second diagnostic deadline:
-status reports an unavailable count during a change, or exits nonzero if a
+### Drain a node before stopping it
+
+Use the node's advertised address. Leave it running until the removal
+command succeeds:
+
+```sh
+./target/debug/cluster-ctl --coordinator 127.0.0.1:7000 remove-node 127.0.0.1:7003
+# removed 127.0.0.1:7003 at epoch 3
+./target/debug/cluster-ctl --coordinator 127.0.0.1:7000 status
+redis-cli -p 6379 LRANGE tasks 0 -1
+redis-cli -p 6380 GET greeting
+```
+
+Exit 0 means all moved ranges have been activated, the donor copies have
+been cleaned up, and all participants have installed the new ring. The
+removed process is not stopped by the CLI. Now Ctrl-C in its terminal (or
+send SIGTERM on Unix). It stops listening and finishes already accepted
+exchanges, so shutdown can wait on a paused router without delaying the
+drain itself. To re-add the same ID later, start a fresh storage process;
+the removed process retains its installed epoch and is not a fresh joiner.
+Removal rejects unknown addresses and the last remaining member.
+
+### Monitor membership changes
+
+Only one add or remove runs at a time; an overlapping request returns a
+busy error. A disconnected CLI does not cancel a change already in progress.
+Run `status` in a separate terminal. Once read-only preflight passes, it
+reports the committed and target epochs, the phase, ranges published
+(`ready`) and ranges cleaned. Until commit, node rows cover all participants,
+including the joining or departing node. A drained node no longer appears
+once the new view commits. Counts are physical keys (a whole list counts as
+one); staged and retained copies can be included during a move. Progress is
+a snapshot, while counts are independent per-node samples taken afterward.
+Counts have a one-second diagnostic deadline: status reports an unavailable
+count during a change, or exits nonzero if a
 count fails while idle. The read-only join discovery also has a one-second
 deadline; if a valid node is too slow to identify itself, retry the add. Data and
 transfer RPCs don't use these deadlines.
 
-`cargo test --locked --test cluster_tcp` exercises the RESP2 API and live joins
-across separate processes. Stop the demo with Ctrl-C in each terminal when
-done; its data is in memory.
+`cargo test --locked --test cluster_tcp` exercises the RESP2 API, joins and
+drains across separate processes. Stop the demo with Ctrl-C in each terminal
+when done; its data is in memory.
 
 ## Ring placement
 
@@ -202,13 +228,15 @@ Other client connections can make progress while one waits.
 
 ## Ownership and migration protocol
 
-`src/coordinator.rs` serializes joins. It validates a reachable, empty node
-without serving grants, then computes the disjoint `Ring::changes_to` intervals
-from committed epoch `E` to pending epoch `E+1`. `src/node/handoff.rs` enforces
-change-scoped grants and transfers each interval over TCP. The process test
-`cargo test --locked --test cluster_tcp join::` holds transfer and finalization
-RPCs while real routers, the CLI and the coordinator continue running. Draining
-will use the same handoff rule but is not yet wired into the coordinator.
+`src/coordinator.rs` serializes membership changes. It either verifies a
+reachable, empty joiner without serving grants or identifies a current
+member to drain. It computes the disjoint `Ring::changes_to` intervals
+from committed epoch `E` to pending epoch `E+1`. For a drain, the leaver
+donates all its intervals to their respective new owners and receives
+none. `src/node/handoff.rs` enforces change-scoped grants and transfers
+each interval over TCP. The cluster process tests hold transfer and
+finalization RPCs while real routers, the CLI and the coordinator continue
+running.
 
 ### Placement is not permission
 
@@ -256,7 +284,8 @@ repeated keys, without promising a multi-key snapshot.
    final ring on all participants (including the leaver, if any). Fold the
    overrides into the base view without changing who serves. After those
    acknowledgements the coordinator publishes committed `E+1` and the CLI can
-   report success. A drained node then owns and holds no keys.
+   report success. The leaver checks that its store is empty before
+   acknowledging finalization; its installed view gives it no serving rights.
 
 For a key moving from A to B, “finish” below means a previously admitted local
 operation may complete, not that its reply must already be on the wire:
@@ -316,10 +345,10 @@ transfer is outside the no-crash, eventual-delivery model.
 
 Use one data RPC per internal TCP connection. The router sends only
 once an accepted handler signals it is ready, so a connection closed before
-that signal has submitted nothing. In the planned drain, removing a node
-will not terminate it or wait for routers. On orderly shutdown, stop accepting
-connections and let ready handlers finish their exchanges, including any old replies or new
-refusals. A paused peer can delay handler shutdown, not membership completion.
+that signal has submitted nothing. Removing a node does not terminate it or
+wait for routers. On orderly shutdown the storage process drops its listener
+before waiting for accepted handlers, allowing them to send old replies or
+new refusals. A paused peer can delay process exit, not membership completion.
 Forcibly killing a node mid-RPC is outside the no-crash model and does not
 make an ambiguous write retryable.
 
@@ -382,9 +411,9 @@ deadline or implied permission to retry.
 
 ## Scope
 
-Live joins protect acknowledged writes across a move and prevent two nodes
-from serving the same key. Reads during
-a move may be stale; linearizability is not a goal. The failure model assumes
+Live joins and drains protect acknowledged writes across a move and prevent
+two nodes from serving the same key. Reads during a move may be stale;
+linearizability is not a goal. The failure model assumes
 no process crashes and eventual message delivery, with slow messages and
 paused routers allowed. Replication, persistence and crash recovery are out
 of scope.

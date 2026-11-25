@@ -106,20 +106,6 @@ fn endpoint(id: &str, addr: SocketAddr) -> Endpoint {
     }
 }
 
-async fn count(addr: SocketAddr, id: &str, epoch: &[u8], expected: &[u8]) {
-    let mut conn = AsyncBufReader::new(TcpStream::connect(addr).await.unwrap());
-    let mut ready = [0; 4];
-    conn.read_exact(&mut ready).await.unwrap();
-    assert_eq!(&ready, b"KS1N");
-    conn.write_all(&request_bytes(&[b"COUNT", id.as_bytes()]))
-        .await
-        .unwrap();
-    assert_eq!(
-        read_frame(&mut conn).await,
-        [b"OK".to_vec(), epoch.to_vec(), expected.to_vec()]
-    );
-}
-
 #[tokio::test]
 async fn range_handoff_preserves_bytes_and_order_through_held_tcp_phases() {
     timeout(WAIT, check_handoff()).await.unwrap();

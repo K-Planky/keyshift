@@ -4,22 +4,8 @@ use std::sync::{
 };
 
 use keyshift::ring::hash_key;
-use tokio::sync::Notify;
 
 use super::*;
-
-#[derive(Default)]
-struct Gate {
-    reached: Notify,
-    release: Notify,
-}
-
-impl Gate {
-    async fn hold(&self) {
-        self.reached.notify_one();
-        self.release.notified().await;
-    }
-}
 
 #[derive(Default)]
 struct Steps {
@@ -69,38 +55,6 @@ async fn proxy(listener: TcpListener, store: SocketAddr, steps: Option<Arc<Steps
             }
         });
     }
-}
-
-fn start_joiner(id: &str, vnodes: &str) -> (Process, SocketAddr) {
-    let mut node = Process::spawn(
-        env!("CARGO_BIN_EXE_storage-node"),
-        &["--listen", "127.0.0.1:0", "--id", id, "--vnodes", vnodes],
-    );
-    let addr = node.ready_addr("storage-node");
-    (node, addr)
-}
-
-fn ctl(coordinator: SocketAddr, args: &[&str]) -> Process {
-    let address = coordinator.to_string();
-    let mut prefix = vec!["--coordinator", &address];
-    prefix.extend_from_slice(args);
-    Process::spawn(env!("CARGO_BIN_EXE_cluster-ctl"), &prefix)
-}
-
-async fn finish(mut process: Process) -> (bool, String) {
-    tokio::task::spawn_blocking(move || process.finish())
-        .await
-        .unwrap()
-}
-
-fn keys<const N: usize>(matches: impl Fn(&[u8]) -> bool) -> [[u8; 4]; N] {
-    (0..100_000u32)
-        .map(u32::to_be_bytes)
-        .filter(|key| matches(key))
-        .take(N)
-        .collect::<Vec<_>>()
-        .try_into()
-        .expect("enough matching keys")
 }
 
 #[tokio::test]
@@ -289,36 +243,6 @@ async fn check_live_join() {
     });
     check_placement(c, &View::new(3, endpoints).unwrap(), &checks).await;
     proxy.abort();
-}
-
-async fn check_placement(c: SocketAddr, expected: &View, checks: &[(&[&[u8]], &[u8])]) {
-    let routing = coordinator::fetch_view(c).await.unwrap();
-    assert_eq!(routing.version(), (expected.epoch(), 0));
-    let status = coordinator::status(c).await.unwrap();
-    assert!(status.change.is_none());
-    assert_eq!(status.view.endpoints(), expected.endpoints());
-    for (endpoint, count) in expected.endpoints().iter().zip(status.key_counts) {
-        let owns = |key| expected.ring().owner(key) == Some(&endpoint.member.id);
-        assert_eq!(
-            count,
-            Some(checks.iter().filter(|(cmd, _)| owns(cmd[1])).count() as u64)
-        );
-        for (cmd, reply) in checks {
-            let result = data(endpoint.addr, 1, cmd).await;
-            if owns(cmd[1]) {
-                assert_eq!(result, redis(reply));
-            } else {
-                let refuse = DataReply::NotServing {
-                    epoch: expected.epoch(),
-                };
-                assert_eq!(result, refuse);
-                assert_eq!(
-                    data(endpoint.addr, expected.epoch(), &[b"SET", cmd[1], b"never"]).await,
-                    refuse
-                );
-            }
-        }
-    }
 }
 
 #[tokio::test]

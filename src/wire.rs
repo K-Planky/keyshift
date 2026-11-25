@@ -4,6 +4,7 @@ use std::{future::Future, io, net::SocketAddr};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 
 use crate::resp::{self, Request};
 
@@ -40,20 +41,36 @@ pub(crate) async fn serve<F, Fut>(
     listener: TcpListener,
     role: &'static str,
     ready: &'static [u8; 4],
+    shutdown: impl Future<Output = io::Result<()>>,
     handle: F,
 ) -> io::Result<()>
 where
     F: Fn(Connection) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = io::Result<()>> + Send + 'static,
 {
-    loop {
-        let (stream, peer) = listener.accept().await?;
+    tokio::pin!(shutdown);
+    let mut handlers = JoinSet::new();
+    let result = loop {
+        let (stream, peer) = tokio::select! {
+            biased;
+            result = &mut shutdown => break result,
+            Some(result) = handlers.join_next(), if !handlers.is_empty() => {
+                if let Err(error) = result {
+                    eprintln!("{role}: handler task failed: {error}");
+                }
+                continue;
+            }
+            incoming = listener.accept() => match incoming {
+                Ok(connection) => connection,
+                Err(error) => break Err(error),
+            },
+        };
         if let Err(error) = stream.set_nodelay(true) {
             eprintln!("{role}: setting TCP_NODELAY for {peer}: {error}");
             continue;
         }
         let handle = handle.clone();
-        tokio::spawn(async move {
+        handlers.spawn(async move {
             let mut conn = BufReader::new(stream);
             // Signal from an accepted handler, not just because connect succeeded.
             let result = match conn.write_all(ready).await {
@@ -64,7 +81,17 @@ where
                 eprintln!("{role}: exchange with {peer}: {error}");
             }
         });
+    };
+    // Make the address unreachable before waiting on existing exchanges.
+    // In particular, a ready handler might still owe an applied write's
+    // reply or be waiting for a paused router to send its stale request.
+    drop(listener);
+    while let Some(result) = handlers.join_next().await {
+        if let Err(error) = result {
+            eprintln!("{role}: handler task failed during shutdown: {error}");
+        }
     }
+    result
 }
 
 pub(crate) fn append_frame(encoded: &mut Vec<u8>, fields: &[impl AsRef<[u8]>]) -> io::Result<()> {

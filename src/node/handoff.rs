@@ -287,6 +287,9 @@ impl Node {
         if change.unfinished != 0 {
             return Err(invalid("cannot finalize with unfinished local ranges"));
         }
+        if change.pending.endpoint(&self.id).is_none() && state.store.key_count() != 0 {
+            return Err(invalid("cannot finalize removal while local keys remain"));
+        }
         let LocalChange { pending, moves, .. } = state.change.take().expect("checked change");
         // Identical serving rights on either side of this atomic update.
         let old = state.installed.replace(pending);

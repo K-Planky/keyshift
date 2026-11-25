@@ -1,4 +1,4 @@
-//! Bootstrap, serialize live joins, and publish independent routing snapshots.
+//! Bootstrap, serialize live membership changes, and publish routing snapshots.
 
 use std::{
     io,
@@ -9,7 +9,7 @@ use std::{
 
 use tokio::{net::TcpListener, time::timeout};
 
-use crate::cluster::{INITIAL_EPOCH, Routing, View, check_addr};
+use crate::cluster::{Endpoint, INITIAL_EPOCH, Routing, View, check_addr};
 use crate::node::{self, handoff};
 use crate::ring::HashRange;
 use crate::wire::{self, COORDINATOR_READY, Connection, invalid, parse_field};
@@ -23,10 +23,52 @@ pub async fn fetch_view(addr: SocketAddr) -> io::Result<Routing> {
 }
 
 pub async fn add_node(coordinator: SocketAddr, addr: SocketAddr) -> io::Result<u64> {
-    let mut conn = query(coordinator, &[b"ADD", addr.to_string().as_bytes()]).await?;
+    request_change(coordinator, ChangeKind::Add, addr).await
+}
+
+pub async fn remove_node(coordinator: SocketAddr, addr: SocketAddr) -> io::Result<u64> {
+    request_change(coordinator, ChangeKind::Remove, addr).await
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeKind {
+    Add,
+    Remove,
+}
+
+impl ChangeKind {
+    pub fn command(self) -> &'static str {
+        match self {
+            Self::Add => "add-node",
+            Self::Remove => "remove-node",
+        }
+    }
+
+    fn tag(self) -> &'static [u8] {
+        match self {
+            Self::Add => b"ADD",
+            Self::Remove => b"REMOVE",
+        }
+    }
+
+    fn from_tag(tag: &[u8]) -> io::Result<Self> {
+        match tag {
+            b"ADD" => Ok(Self::Add),
+            b"REMOVE" => Ok(Self::Remove),
+            _ => Err(invalid("unknown membership operation")),
+        }
+    }
+}
+
+async fn request_change(
+    coordinator: SocketAddr,
+    kind: ChangeKind,
+    addr: SocketAddr,
+) -> io::Result<u64> {
+    let mut conn = query(coordinator, &[kind.tag(), addr.to_string().as_bytes()]).await?;
     let fields = wire::read_result(&mut conn).await?;
     let [epoch] = fields.as_slice() else {
-        return Err(invalid("unexpected add-node reply fields"));
+        return Err(invalid("unexpected membership reply fields"));
     };
     parse_field(epoch)
 }
@@ -51,6 +93,7 @@ struct State {
 
 struct Change {
     target: Arc<View>,
+    participants: Arc<View>,
     status: ChangeStatus,
     published: Option<HashRange>,
 }
@@ -72,7 +115,7 @@ impl State {
 }
 
 impl Coordinator {
-    async fn add(&self, addr: SocketAddr) -> io::Result<u64> {
+    async fn change_membership(&self, kind: ChangeKind, addr: SocketAddr) -> io::Result<u64> {
         let _permit = self
             .membership
             .try_lock()
@@ -87,35 +130,14 @@ impl Coordinator {
             state.committed.clone()
         };
         // Preflight has no side effects. Invalid requests leave the cluster idle.
-        check_addr(addr)?;
-        if base
-            .endpoints()
-            .iter()
-            .any(|endpoint| endpoint.addr == addr)
-        {
-            return Err(invalid("address is already a cluster member"));
-        }
-        // A wrong-role listener may never send a readiness marker (e.g. a
-        // router waiting for RESP). Only read-only preflight has this deadline.
-        let joiner = timeout(Duration::from_secs(1), node::discover(addr))
-            .await
-            .unwrap_or_else(|_| {
-                Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "discovery deadline elapsed",
-                ))
-            })
-            .map_err(|error| io::Error::other(format!("discover joiner at {addr}: {error}")))?;
+        let (changed, endpoints) = preflight(&base, kind, addr).await?;
         let epoch = base
             .epoch()
             .checked_add(1)
             .ok_or_else(|| invalid("epoch exhausted"))?;
         let (target, moves) = tokio::task::spawn_blocking({
             let base = base.clone();
-            let joiner = joiner.clone();
             move || {
-                let mut endpoints = base.endpoints().to_vec();
-                endpoints.push(joiner);
                 let target = Arc::new(View::new(epoch, endpoints)?);
                 let moves = handoff::plan(&base, &target)?;
                 Ok::<_, io::Error>((target, moves))
@@ -124,11 +146,19 @@ impl Coordinator {
         .await
         .map_err(io::Error::other)??;
 
+        // For a single add or remove, the larger view is exactly the union.
+        let participants = match kind {
+            ChangeKind::Add => target.clone(),
+            ChangeKind::Remove => base.clone(),
+        };
         self.state.lock().unwrap().change = Some(Change {
             target: target.clone(),
+            participants: participants.clone(),
             status: ChangeStatus {
                 committed_epoch: base.epoch(),
-                joiner: addr,
+                target_epoch: epoch,
+                kind,
+                addr,
                 phase: "begin".into(),
                 ready: 0,
                 cleaned: 0,
@@ -140,7 +170,12 @@ impl Coordinator {
         // The handler owns the operation through completion even if the CLI
         // disconnects. Never unwind grants on a transport error.
         let result = async {
-            for endpoint in std::iter::once(&joiner).chain(base.endpoints()) {
+            handoff::begin(&changed, &base, &target).await?;
+            for endpoint in participants
+                .endpoints()
+                .iter()
+                .filter(|node| node.addr != addr)
+            {
                 handoff::begin(endpoint, &base, &target).await?;
             }
             for moving in moves {
@@ -165,7 +200,7 @@ impl Coordinator {
                 self.update_change(|change| change.status.cleaned += 1);
             }
             self.phase("finalize");
-            for endpoint in target.endpoints() {
+            for endpoint in participants.endpoints() {
                 handoff::finalize(endpoint, epoch).await?;
             }
             Ok::<(), io::Error>(())
@@ -180,7 +215,7 @@ impl Coordinator {
             }
             Err(error) => {
                 self.update_change(|change| change.status.failure = Some(error.to_string()));
-                eprintln!("coordinator: add-node {addr} incomplete: {error}");
+                eprintln!("coordinator: {} {addr} incomplete: {error}", kind.command());
                 Err(error)
             }
         }
@@ -199,6 +234,43 @@ impl Coordinator {
 
     fn phase(&self, phase: &str) {
         self.update_change(|change| change.status.phase = phase.to_owned());
+    }
+}
+
+async fn preflight(
+    base: &View,
+    kind: ChangeKind,
+    addr: SocketAddr,
+) -> io::Result<(Endpoint, Vec<Endpoint>)> {
+    check_addr(addr)?;
+    let mut endpoints = base.endpoints().to_vec();
+    let existing = endpoints.iter().position(|node| node.addr == addr);
+    match kind {
+        ChangeKind::Add => {
+            if existing.is_some() {
+                return Err(invalid("address is already a cluster member"));
+            }
+            // A wrong-role listener may never send a readiness marker (e.g.
+            // a router waiting for RESP). Discovery has no side effects.
+            let joiner = timeout(Duration::from_secs(1), node::discover(addr))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "discovery deadline elapsed",
+                    ))
+                })
+                .map_err(|error| io::Error::other(format!("discover joiner at {addr}: {error}")))?;
+            endpoints.push(joiner.clone());
+            Ok((joiner, endpoints))
+        }
+        ChangeKind::Remove => {
+            let index = existing.ok_or_else(|| invalid("address is not a cluster member"))?;
+            if endpoints.len() == 1 {
+                return Err(invalid("cannot remove the last storage node"));
+            }
+            Ok((endpoints.remove(index), endpoints))
+        }
     }
 }
 
@@ -227,9 +299,13 @@ pub async fn run(listener: TcpListener, view: View) -> io::Result<()> {
         }),
         membership: tokio::sync::Mutex::new(()),
     });
-    wire::serve(listener, "coordinator", COORDINATOR_READY, move |conn| {
-        handle(conn, coordinator.clone())
-    })
+    wire::serve(
+        listener,
+        "coordinator",
+        COORDINATOR_READY,
+        std::future::pending(),
+        move |conn| handle(conn, coordinator.clone()),
+    )
     .await
 }
 
@@ -255,14 +331,14 @@ async fn handle(mut conn: Connection, coordinator: Arc<Coordinator>) -> io::Resu
             view.send(&mut conn).await
         }
         [kind] if kind == b"STATUS" => coordinator.send_status(&mut conn).await,
-        [kind, addr] if kind == b"ADD" => {
-            let result = match parse_field(addr) {
-                Ok(addr) => coordinator
-                    .add(addr)
-                    .await
-                    .map(|epoch| vec![epoch.to_string().into_bytes()]),
-                Err(error) => Err(error),
-            };
+        [kind, addr] => {
+            let result = async {
+                let kind = ChangeKind::from_tag(kind)?;
+                let addr = parse_field(addr)?;
+                let epoch = coordinator.change_membership(kind, addr).await?;
+                Ok(vec![epoch.to_string().into_bytes()])
+            }
+            .await;
             wire::write_result(&mut conn, result).await
         }
         _ => {

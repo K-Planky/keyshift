@@ -2,7 +2,7 @@ use std::{env, error::Error, net::SocketAddr};
 
 use keyshift::coordinator;
 
-const USAGE: &str = "usage: cluster-ctl --coordinator <ip:port> {status | add-node <ip:port>}";
+const USAGE: &str = "usage: cluster-ctl --coordinator <ip:port> {status | add-node <ip:port> | remove-node <ip:port>}";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -18,14 +18,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .map_err(|_| "--coordinator requires an IP:port")?;
     match command {
         [cmd] if cmd == "status" => print_status(addr).await,
-        [cmd, node] if cmd == "add-node" => {
+        [cmd, node] if cmd == "add-node" || cmd == "remove-node" => {
             let node = node
                 .parse()
-                .map_err(|_| "add-node requires an advertised IP:port")?;
-            let epoch = coordinator::add_node(addr, node)
-                .await
-                .map_err(|error| format!("add-node {node} via coordinator {addr}: {error}"))?;
-            println!("added {node} at epoch {epoch}");
+                .map_err(|_| format!("{cmd} requires an advertised IP:port"))?;
+            let (verb, result) = if cmd == "add-node" {
+                ("added", coordinator::add_node(addr, node).await)
+            } else {
+                ("removed", coordinator::remove_node(addr, node).await)
+            };
+            let epoch =
+                result.map_err(|error| format!("{cmd} {node} via coordinator {addr}: {error}"))?;
+            println!("{verb} {node} at epoch {epoch}");
             Ok(())
         }
         _ => Err(USAGE.into()),
@@ -40,9 +44,10 @@ async fn print_status(addr: SocketAddr) -> Result<(), Box<dyn Error>> {
         Some(change) => {
             println!("epoch {}", change.committed_epoch);
             println!(
-                "change add-node {} target-epoch={} phase={} ready={}/{} cleaned={}/{}",
-                change.joiner,
-                status.view.epoch(),
+                "change {} {} target-epoch={} phase={} ready={}/{} cleaned={}/{}",
+                change.kind.command(),
+                change.addr,
+                change.target_epoch,
                 change.phase,
                 change.ready,
                 change.total,
